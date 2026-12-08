@@ -32,7 +32,7 @@ const log = new Log('TaskTracker');
 // Resolved path to the wayland-idle.py helper (outside asar archive)
 const _waylandIdleScript = path.join(
   __dirname.replace('app.asar', 'app.asar.unpacked'),
-  'wayland-idle.py',
+  '../utils/wayland-idle.py',
 );
 
 const _isLinuxWayland = () =>
