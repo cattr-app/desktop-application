@@ -522,7 +522,6 @@ class TaskTracker extends EventEmitter {
 
     // Enable active window tracking
     const trackingFeatures = await trackingFeature.getCurrentFeatures();
-    console.log(trackingFeatures);
     if (trackingFeatures.includes('APP_MONITORING'))
       activeWindow.start();
 
