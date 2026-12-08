@@ -1,4 +1,5 @@
 const { EventEmitter } = require('events');
+const { execFile } = require('child_process');
 const { powerMonitor } = require('electron');
 const Log = require('../utils/log');
 const { Task, Project } = require('../models').db.models;
@@ -17,6 +18,44 @@ const activeWindow = require('./active-window');
 const ScreenshotsState = require('../constants/ScreenshotsState')
 
 const log = new Log('TaskTracker');
+
+/**
+ * On GNOME Wayland, Electron's powerMonitor.getSystemIdleTime() always returns 0.
+ * It uses X11's XScreenSaverQueryInfo via XWayland, but Wayland input events never
+ * flow through XWayland, so the X11 idle counter never increments.
+ * This helper uses GNOME Mutter's DBus IdleMonitor instead, which correctly tracks
+ * idle time regardless of whether input came from Wayland or X11 clients.
+ * Falls back to powerMonitor on X11, macOS, and Windows.
+ * @returns {Promise<number>} System idle time in seconds
+ */
+const getIdleTimeSecs = () => {
+  if (
+    process.platform === 'linux' &&
+    (process.env.WAYLAND_DISPLAY !== undefined || process.env.XDG_SESSION_TYPE === 'wayland')
+  ) {
+    return new Promise(resolve => {
+      execFile(
+        'gdbus',
+        [
+          'call', '--session',
+          '--dest', 'org.gnome.Mutter.IdleMonitor',
+          '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
+          '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime',
+        ],
+        { timeout: 2000, encoding: 'utf8' },
+        (err, stdout) => {
+          if (err) {
+            resolve(powerMonitor.getSystemIdleTime());
+            return;
+          }
+          const match = stdout.match(/(\d+)/);
+          resolve(match ? Math.floor(parseInt(match[1], 10) / 1000) : powerMonitor.getSystemIdleTime());
+        },
+      );
+    });
+  }
+  return Promise.resolve(powerMonitor.getSystemIdleTime());
+};
 
 class TaskTracker extends EventEmitter {
 
@@ -260,25 +299,34 @@ class TaskTracker extends EventEmitter {
     if (this.inactivityDetectionTimerId)
       throw new UIError(500, 'Reject request to spawn overlapping inactivity detector');
 
-    // Starts new interval timer to check idle time each second
-    this.inactivityDetectionTimerId = setInterval(() => {
+    // Starts new interval timer to check idle time each second.
+    // getIdleTimeSecs() is async (DBus call on Wayland), so guard against overlapping checks.
+    let _idleCheckInProgress = false;
+    this.inactivityDetectionTimerId = setInterval(async () => {
 
-      // Get system idle time counter
-      const currentIdleTime = powerMonitor.getSystemIdleTime();
+      if (_idleCheckInProgress) return;
+      _idleCheckInProgress = true;
 
-      // Handle inactivity, if system idle time is over the limit for this account
-      if (currentIdleTime > this.inactivityTimeLimit) {
+      try {
+        // Get system idle time counter (Wayland-aware)
+        const currentIdleTime = await getIdleTimeSecs();
 
-        // Dispatch corresponding event
-        this.emit('inactivity-detected');
+        // Handle inactivity, if system idle time is over the limit for this account
+        if (currentIdleTime > this.inactivityTimeLimit) {
 
-        // Trigger inactivity detection routine
-        this.triggerInactivityDetection();
+          // Dispatch corresponding event
+          this.emit('inactivity-detected');
 
-        // Stops this interval timer
-        clearInterval(this.inactivityDetectionTimerId);
-        this.inactivityDetectionTimerId = null;
+          // Trigger inactivity detection routine
+          this.triggerInactivityDetection();
 
+          // Stops this interval timer
+          clearInterval(this.inactivityDetectionTimerId);
+          this.inactivityDetectionTimerId = null;
+
+        }
+      } finally {
+        _idleCheckInProgress = false;
       }
 
     }, 1000);
@@ -459,7 +507,7 @@ class TaskTracker extends EventEmitter {
     // Dispatch corresponding event
     this.setTrackerStatus(true);
     this.emit(action, this.currentTask.id);
-    log.debug(`Started task "${this.currentTask.name}" with ${this.captureInterval}s capture interval`);
+    log.debug(`Started task "${this.currentTask.name}" with ${this.captureInterval}s capture interval, inactivity limit ${this.inactivityTimeLimit}s`);
 
   }
 
