@@ -412,8 +412,10 @@ class TaskTracker extends EventEmitter {
 
     }
 
-    // Get current user properties, then calculate all necessary intervals
-    const currentUser = await Authentication.getCurrentUser();
+    // Always fetch fresh user properties from the API when starting the tracker
+    // so changes made in the web UI (screenshot interval, inactivity timeout, etc.)
+    // are picked up without requiring a full app restart.
+    const currentUser = await Authentication.getCurrentUser(true);
     this.inactivityTimeLimit = currentUser.inactivityTimeout * 60;
     this.captureInterval = currentUser.screenshotsInterval * 60;
 
