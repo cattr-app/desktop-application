@@ -34,6 +34,19 @@ const getIdleTimeSecs = () => {
     (process.env.WAYLAND_DISPLAY !== undefined || process.env.XDG_SESSION_TYPE === 'wayland')
   ) {
     return new Promise(resolve => {
+      // Pass critical session env vars explicitly — Electron strips them for child processes,
+      // which causes gdbus to fail to connect to the session D-Bus (same issue as wayland-capture.py).
+      const childEnv = {
+        ...process.env,
+        DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || '',
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`,
+        HOME: process.env.HOME || '',
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        ELECTRON_RUN_AS_NODE: undefined,
+        GDK_BACKEND: undefined,
+      };
+      Object.keys(childEnv).forEach(k => { if (childEnv[k] === undefined) delete childEnv[k]; });
+
       execFile(
         'gdbus',
         [
@@ -42,9 +55,10 @@ const getIdleTimeSecs = () => {
           '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
           '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime',
         ],
-        { timeout: 2000, encoding: 'utf8' },
+        { timeout: 2000, encoding: 'utf8', env: childEnv },
         (err, stdout) => {
           if (err) {
+            log.debug(`Mutter IdleMonitor unavailable, falling back to powerMonitor: ${err.message}`);
             resolve(powerMonitor.getSystemIdleTime());
             return;
           }
