@@ -1,3 +1,4 @@
+const path = require('path');
 const { EventEmitter } = require('events');
 const { execFile } = require('child_process');
 const { powerMonitor } = require('electron');
@@ -28,42 +29,49 @@ const log = new Log('TaskTracker');
  * Falls back to powerMonitor on X11, macOS, and Windows.
  * @returns {Promise<number>} System idle time in seconds
  */
+// Resolved path to the wayland-idle.py helper (outside asar archive)
+const _waylandIdleScript = path.join(
+  __dirname.replace('app.asar', 'app.asar.unpacked'),
+  'wayland-idle.py',
+);
+
+const _isLinuxWayland = () =>
+  process.platform === 'linux' &&
+  (process.env.WAYLAND_DISPLAY !== undefined || process.env.XDG_SESSION_TYPE === 'wayland');
+
+/**
+ * Return idle time in seconds using Mutter's IdleMonitor DBus API via Python.
+ *
+ * We use Python (not gdbus) and intentionally omit DISPLAY from the child env.
+ * When an Electron child process inherits DISPLAY=:0, some glib/GTK libraries
+ * open an X11 connection on startup, which Mutter counts as "user activity" and
+ * resets the idle timer to 0. Without DISPLAY the child is a pure D-Bus client
+ * and does not affect the idle counter.
+ */
 const getIdleTimeSecs = () => {
-  if (
-    process.platform === 'linux' &&
-    (process.env.WAYLAND_DISPLAY !== undefined || process.env.XDG_SESSION_TYPE === 'wayland')
-  ) {
+  if (_isLinuxWayland()) {
     return new Promise(resolve => {
-      // Pass critical session env vars explicitly — Electron strips them for child processes,
-      // which causes gdbus to fail to connect to the session D-Bus (same issue as wayland-capture.py).
+      // Minimal env: only D-Bus and PATH — no DISPLAY, no GTK vars
       const childEnv = {
-        ...process.env,
         DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || '',
-        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`,
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR
+          || `/run/user/${process.getuid ? process.getuid() : 1000}`,
         HOME: process.env.HOME || '',
         PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-        ELECTRON_RUN_AS_NODE: undefined,
-        GDK_BACKEND: undefined,
       };
-      Object.keys(childEnv).forEach(k => { if (childEnv[k] === undefined) delete childEnv[k]; });
 
       execFile(
-        'gdbus',
-        [
-          'call', '--session',
-          '--dest', 'org.gnome.Mutter.IdleMonitor',
-          '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
-          '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime',
-        ],
+        'python3',
+        [_waylandIdleScript],
         { timeout: 2000, encoding: 'utf8', env: childEnv },
-        (err, stdout) => {
+        (err, stdout, stderr) => {
           if (err) {
-            log.debug(`Mutter IdleMonitor unavailable, falling back to powerMonitor: ${err.message}`);
+            log.debug(`wayland-idle.py failed (falling back to powerMonitor): ${stderr || err.message}`);
             resolve(powerMonitor.getSystemIdleTime());
             return;
           }
-          const match = stdout.match(/(\d+)/);
-          resolve(match ? Math.floor(parseInt(match[1], 10) / 1000) : powerMonitor.getSystemIdleTime());
+          const secs = parseInt(stdout.trim(), 10);
+          resolve(Number.isFinite(secs) ? secs : powerMonitor.getSystemIdleTime());
         },
       );
     });
