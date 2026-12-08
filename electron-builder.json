@@ -12,6 +12,9 @@
   ],
   "afterSign": "tools/macos-notarization.js",
   "asar": "true",
+  "asarUnpack": [
+    "app/src/utils/wayland-capture.py"
+  ],
   "directories": {
     "buildResources": "resources",
     "output": "target"
