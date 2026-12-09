@@ -136,6 +136,14 @@ class TaskTracker extends EventEmitter {
     this._idleSecsAtDetection = 0;
 
     /**
+     * Timestamp (ms) when the activity-proof popup was shown.
+     * Used to calculate the actual popup elapsed time so we don't
+     * over-deduct when the user clicks before the full countdown expires.
+     * @type {Number}
+     */
+    this._activityProofStartedAt = 0;
+
+    /**
      * Identifier of timer, responsible for negative prove result of activity popup
      * @type {Number|null}
      */
@@ -217,9 +225,14 @@ class TaskTracker extends EventEmitter {
       });
 
       // Push the working portion of the interval (before idle started) so the
-      // user doesn't lose time they actually worked. Total dead time = idle seconds
-      // at detection + the activity-proof countdown duration.
-      const totalIdleSecs = this._idleSecsAtDetection + this.activityProofDuration;
+      // user doesn't lose time they actually worked.
+      // Dead time = idle seconds before detection + actual seconds spent in popup.
+      // Using actual popup elapsed time (not activityProofDuration) avoids
+      // over-deducting when the user clicks before the full countdown expires.
+      const actualProofSecs = this._activityProofStartedAt
+        ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
+        : this.activityProofDuration;
+      const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
       const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
       if (workingTicks >= 1 && this.currentInterval.startedAt) {
         const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
@@ -422,6 +435,10 @@ class TaskTracker extends EventEmitter {
   triggerInactivityDetection() {
 
     log.debug('Inactivity detected, emit activity proof request');
+
+    // Record when the proof popup was shown so we can calculate the actual
+    // elapsed popup time (not the maximum countdown) when the user responds.
+    this._activityProofStartedAt = Date.now();
 
     // Dispatch activity proof request event
     this.emit('activity-proof-request', this.activityProofDuration * 1000);
