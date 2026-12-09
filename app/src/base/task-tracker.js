@@ -129,6 +129,13 @@ class TaskTracker extends EventEmitter {
     this.inactivityDetectorGeneration = 0;
 
     /**
+     * Idle time (seconds) at the moment inactivity was detected.
+     * Used to calculate how much working time to push before stopping.
+     * @type {Number}
+     */
+    this._idleSecsAtDetection = 0;
+
+    /**
      * Identifier of timer, responsible for negative prove result of activity popup
      * @type {Number|null}
      */
@@ -209,7 +216,21 @@ class TaskTracker extends EventEmitter {
         task: { id: this.currentTask.id },
       });
 
-      // Stopping the tracker
+      // Push the working portion of the interval (before idle started) so the
+      // user doesn't lose time they actually worked. Total dead time = idle seconds
+      // at detection + the activity-proof countdown duration.
+      const totalIdleSecs = this._idleSecsAtDetection + this.activityProofDuration;
+      const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
+      if (workingTicks >= 1 && this.currentInterval.startedAt) {
+        const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
+        await this.captureCurrentInterval(
+          workingTicks,
+          this.currentInterval.startedAt,
+          workingEndAt,
+        ).catch(err => log.error('Failed to push partial interval before inactivity stop', err));
+      }
+
+      // Stopping the tracker (without pushing an additional interval)
       await this.stop(false);
 
     });
@@ -347,6 +368,9 @@ class TaskTracker extends EventEmitter {
 
         // Handle inactivity, if system idle time is over the limit for this account
         if (currentIdleTime > this.inactivityTimeLimit) {
+
+          // Record idle duration so we can calculate working time later
+          this._idleSecsAtDetection = currentIdleTime;
 
           // Invalidate this generation so any in-flight awaits are ignored
           this.inactivityDetectorGeneration++;
