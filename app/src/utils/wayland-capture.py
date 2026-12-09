@@ -4,7 +4,10 @@ Capture a screenshot on GNOME/KDE Wayland via the XDG Desktop Portal
 (org.freedesktop.portal.Screenshot).  Outputs a base64-encoded JPEG to stdout.
 
 Dependencies (all pre-installed on Ubuntu + GNOME):
-  python3-dbus, python3-gi, gstreamer1.0-plugins-good
+  python3-dbus, python3-gi, gstreamer1.0-plugins-good, gstreamer1.0-tools
+
+  If gst-launch-1.0 is missing (AppImage / tar.gz installs), install it with:
+    sudo apt install gstreamer1.0-tools   # Debian / Ubuntu
 """
 
 import sys
@@ -12,6 +15,7 @@ import os
 import base64
 import tempfile
 import subprocess
+from urllib.parse import unquote
 import random
 import string
 
@@ -127,7 +131,7 @@ def capture_via_screenshot_portal() -> str:
             'Is xdg-desktop-portal-gnome running?'
         )
 
-    png_path = state['uri'].removeprefix('file://')
+    png_path = unquote(state['uri'].removeprefix('file://'))
     try:
         jpeg_b64 = _png_to_jpeg_base64(png_path)
     finally:

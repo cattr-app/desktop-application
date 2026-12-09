@@ -322,8 +322,11 @@ class TaskTracker extends EventEmitter {
       throw new UIError(500, 'Reject request to spawn overlapping inactivity detector');
 
     // Starts new interval timer to check idle time each second.
-    // getIdleTimeSecs() is async (DBus call on Wayland), so guard against overlapping checks.
+    // getIdleTimeSecs() is async (DBus call on Wayland), so guard against overlapping checks
+    // and against stale results arriving after the detector has been stopped.
     let _idleCheckInProgress = false;
+    let _detectorGeneration = 0;
+    const _myGeneration = ++_detectorGeneration;
     this.inactivityDetectionTimerId = setInterval(async () => {
 
       if (_idleCheckInProgress) return;
@@ -333,8 +336,14 @@ class TaskTracker extends EventEmitter {
         // Get system idle time counter (Wayland-aware)
         const currentIdleTime = await getIdleTimeSecs();
 
+        // Discard result if the detector was stopped while we were awaiting
+        if (_detectorGeneration !== _myGeneration) return;
+
         // Handle inactivity, if system idle time is over the limit for this account
         if (currentIdleTime > this.inactivityTimeLimit) {
+
+          // Invalidate this generation so any in-flight awaits are ignored
+          _detectorGeneration++;
 
           // Dispatch corresponding event
           this.emit('inactivity-detected');
