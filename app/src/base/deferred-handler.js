@@ -3,6 +3,7 @@ const TimeIntervalModel = require('../models').db.models.Interval;
 const Log = require('../utils/log');
 const OfflineMode = require('./offline-mode');
 const TaskTracker = require('./task-tracker');
+const { makeScreenshot } = require('../utils/screenshot');
 
 const log = new Log('DeferredHandler');
 
@@ -63,13 +64,20 @@ const deferredIntervalsPush = async () => {
       if (rawInterval.keyboardActivity)
         preparedInterval.keyboard_fill = rawInterval.keyboardActivity;
 
-      // Push deferred interval
-      let res = null;
+      // Push deferred interval — use stored screenshot or capture a fresh one.
+      // Intervals queued without a screenshot (e.g. when capture failed) need a
+      // new screenshot so the server's validation passes.
+      let screenshot = rawInterval.screenshot || null;
+      if (!screenshot) {
+        try {
+          screenshot = await makeScreenshot();
+        } catch (err) {
+          log.warning(`Could not capture screenshot for deferred interval, pushing without: ${err}`);
+        }
+      }
 
-      if (rawInterval.screenshot)
-        res = await IntervalsController.pushTimeInterval(preparedInterval);
-      else
-        res = await IntervalsController.pushTimeInterval(preparedInterval, rawInterval.screenshot);
+      let res = null;
+      res = await IntervalsController.pushTimeInterval(preparedInterval, screenshot);
 
       log.debug(`Deferred interval (${res.response.data.id}) has been pushed`);
 
@@ -121,3 +129,7 @@ const deferredIntervalsPush = async () => {
 // Push deferred intervals if connection is restored
 OfflineMode.on('connection-restored', deferredIntervalsPush);
 OfflineMode.once('connection-ok', deferredIntervalsPush);
+
+// Also retry the queue every 60 seconds so intervals queued due to screenshot
+// failures (not network failures) are eventually uploaded without user action.
+setInterval(deferredIntervalsPush, 60 * 1000);
