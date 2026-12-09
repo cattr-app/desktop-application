@@ -122,6 +122,13 @@ class TaskTracker extends EventEmitter {
     this.inactivityDetectionTimerId = null;
 
     /**
+     * Generation counter for the inactivity detector.
+     * Incremented when the detector is stopped so stale async results are discarded.
+     * @type {Number}
+     */
+    this.inactivityDetectorGeneration = 0;
+
+    /**
      * Identifier of timer, responsible for negative prove result of activity popup
      * @type {Number|null}
      */
@@ -325,8 +332,7 @@ class TaskTracker extends EventEmitter {
     // getIdleTimeSecs() is async (DBus call on Wayland), so guard against overlapping checks
     // and against stale results arriving after the detector has been stopped.
     let _idleCheckInProgress = false;
-    let _detectorGeneration = 0;
-    const _myGeneration = ++_detectorGeneration;
+    const _myGeneration = ++this.inactivityDetectorGeneration;
     this.inactivityDetectionTimerId = setInterval(async () => {
 
       if (_idleCheckInProgress) return;
@@ -336,14 +342,14 @@ class TaskTracker extends EventEmitter {
         // Get system idle time counter (Wayland-aware)
         const currentIdleTime = await getIdleTimeSecs();
 
-        // Discard result if the detector was stopped while we were awaiting
-        if (_detectorGeneration !== _myGeneration) return;
+        // Discard result if the detector was stopped or restarted while we were awaiting
+        if (this.inactivityDetectorGeneration !== _myGeneration) return;
 
         // Handle inactivity, if system idle time is over the limit for this account
         if (currentIdleTime > this.inactivityTimeLimit) {
 
           // Invalidate this generation so any in-flight awaits are ignored
-          _detectorGeneration++;
+          this.inactivityDetectorGeneration++;
 
           // Dispatch corresponding event
           this.emit('inactivity-detected');
@@ -375,6 +381,9 @@ class TaskTracker extends EventEmitter {
     // Soft-fail if inactivity detector is not running
     if (!this.inactivityDetectionTimerId)
       return false;
+
+    // Invalidate the current generation so any in-flight async idle check is discarded
+    this.inactivityDetectorGeneration++;
 
     // Stop interval timer, then clear detection timer ID
     clearInterval(this.inactivityDetectionTimerId);
@@ -491,10 +500,13 @@ class TaskTracker extends EventEmitter {
 
     }
 
-    // Always fetch fresh user properties from the API when starting the tracker
-    // so changes made in the web UI (screenshot interval, inactivity timeout, etc.)
-    // are picked up without requiring a full app restart.
-    const currentUser = await Authentication.getCurrentUser(true);
+    // Fetch fresh user properties from the API when starting the tracker so changes
+    // made in the web UI take effect immediately. Use a 5 s timeout and fall back to
+    // the cached user to avoid blocking tracker start if the network is slow.
+    const currentUser = await Promise.race([
+      Authentication.getCurrentUser(true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+    ]).catch(() => Authentication.getCurrentUser());
     this.inactivityTimeLimit = currentUser.inactivityTimeout * 60;
     this.captureInterval = currentUser.screenshotsInterval * 60;
 

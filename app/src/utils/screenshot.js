@@ -13,7 +13,7 @@ const log = new Log('Screenshot');
  */
 const isLinuxWayland = () =>
   process.platform === 'linux' &&
-  (process.env.WAYLAND_DISPLAY !== undefined ||
+  (Boolean(process.env.WAYLAND_DISPLAY) ||
     process.env.XDG_SESSION_TYPE === 'wayland');
 
 /**
@@ -27,7 +27,7 @@ const makeWaylandScreenshot = () =>
     // wayland-capture.py must live outside the asar archive so Python can read it.
     // Electron-builder's asarUnpack puts it in app.asar.unpacked at the same relative path.
     const scriptPath = path.join(
-      __dirname.replace('app.asar', 'app.asar.unpacked'),
+      __dirname.replace(/(^|[/\\])app\.asar([/\\]|$)/, '$1app.asar.unpacked$2'),
       'wayland-capture.py',
     );
     const timeStart = Date.now();
@@ -54,7 +54,7 @@ const makeWaylandScreenshot = () =>
     execFile(
       'python3',
       [scriptPath],
-      { timeout: 15_000, encoding: 'utf8', env: childEnv, maxBuffer: 20 * 1024 * 1024 },
+      { timeout: 30_000, encoding: 'utf8', env: childEnv, maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           const msg = stderr ? stderr.trim() : err.message;

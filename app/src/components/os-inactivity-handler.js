@@ -151,8 +151,9 @@ class OsInactivityHandler {
 
         }
 
-        // If the tracker was stopped due to inactivity, show a follow-up notice
-        if (!result) {
+        // Show a follow-up notice only when the tracker was actually stopped
+        // (result === false means the user did not confirm activity in time)
+        if (result === false) {
 
           const notify = new Notification({
             title: translation.translate('Cattr'),

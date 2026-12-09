@@ -55,7 +55,13 @@
       "Type": "Application",
       "Keywords": "time;tracker;cattr;tracking;",
       "MimeType": "x-scheme-handler/cattr;"
-    }
+    },
+    "depends": [
+      "python3-dbus",
+      "python3-gi",
+      "gstreamer1.0-tools",
+      "gstreamer1.0-plugins-good"
+    ]
   },
   "win": {
     "publisherName": "amazingcat LLC",
