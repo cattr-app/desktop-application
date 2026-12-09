@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-Capture a screenshot on GNOME/KDE Wayland via the XDG Desktop Portal
-(org.freedesktop.portal.Screenshot).  Outputs a base64-encoded JPEG to stdout.
+Capture a screenshot on GNOME/KDE Wayland without a screen flash.
+
+Strategy:
+  1. Try org.gnome.Shell.Screenshot with flash=False — silent, GNOME only.
+  2. Fall back to org.freedesktop.portal.Screenshot — works on KDE etc.
+     (may cause a brief compositor flash on some setups)
 
 Dependencies:
   python3-dbus, python3-gi  (pre-installed on Ubuntu + GNOME)
@@ -31,6 +35,9 @@ except ImportError as exc:
     sys.exit(2)
 
 TIMEOUT_MS = 12_000  # 12 s — enough for the portal to respond
+
+# Must be set before any SessionBus() calls
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 
 
 def _rand_token(n=10):
@@ -65,13 +72,38 @@ def _png_to_jpeg_base64(png_path: str, quality: int = 85) -> str:
             os.unlink(jpg_path)
 
 
+def capture_via_gnome_shell() -> str:
+    """
+    Use org.gnome.Shell.Screenshot with flash=False for a silent capture.
+    GNOME-only. Raises dbus.exceptions.DBusException on non-GNOME compositors.
+    Returns base64-encoded JPEG string.
+    """
+    bus = dbus.SessionBus()
+    shell = bus.get_object('org.gnome.Shell', '/org/gnome/Shell/Screenshot')
+    iface = dbus.Interface(shell, 'org.gnome.Shell.Screenshot')
+
+    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+        png_path = f.name
+
+    try:
+        # Screenshot(include_cursor, flash, filename)
+        success, _ = iface.Screenshot(False, False, png_path)
+        if not success:
+            raise RuntimeError('org.gnome.Shell.Screenshot returned success=false')
+        return _png_to_jpeg_base64(png_path)
+    finally:
+        try:
+            os.unlink(png_path)
+        except OSError:
+            pass
+
+
 def capture_via_screenshot_portal() -> str:
     """
     Call org.freedesktop.portal.Screenshot, wait for the Response signal,
     then convert the returned PNG to base64 JPEG.
     Returns base64-encoded JPEG string.
     """
-    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
 
     portal_obj = bus.get_object(
@@ -147,8 +179,11 @@ def capture_via_screenshot_portal() -> str:
 
 def main():
     try:
-        b64 = capture_via_screenshot_portal()
-        # Write to stdout — the Node.js caller reads this
+        # Prefer the GNOME Shell API (no flash); fall back to the XDG portal
+        try:
+            b64 = capture_via_gnome_shell()
+        except Exception:
+            b64 = capture_via_screenshot_portal()
         sys.stdout.write(b64)
         sys.stdout.flush()
         sys.exit(0)
