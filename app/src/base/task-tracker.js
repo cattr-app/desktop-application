@@ -217,23 +217,24 @@ class TaskTracker extends EventEmitter {
 
       }
 
-      // Inactivity is not detected, dispatching corresponding event
-      log.debug('Activity is not confirmed via interactive popup, stopping tracker');
-      this.emit('activity-proof-result-not-accepted', {
-        duration: this.ticker.ticks,
-        task: { id: this.currentTask.id },
-      });
-
-      // Push the working portion of the interval (before idle started) so the
-      // user doesn't lose time they actually worked.
-      // Dead time = idle seconds before detection + actual seconds spent in popup.
-      // Using actual popup elapsed time (not activityProofDuration) avoids
-      // over-deducting when the user clicks before the full countdown expires.
+      // Calculate dead time (idle + popup elapsed) BEFORE emitting the event so
+      // the renderer receives the correct lost amount. Using actual popup elapsed
+      // time avoids over-deducting when the user clicks before the countdown ends.
       const actualProofSecs = this._activityProofStartedAt
         ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
         : this.activityProofDuration;
       const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
       const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
+      // Pass only the truly discarded ticks (idle + popup) so the renderer
+      // subtracts the right amount and shows the correct main-timer total.
+      const actualLostTicks = this.ticker.ticks - workingTicks;
+
+      log.debug('Activity is not confirmed via interactive popup, stopping tracker');
+      this.emit('activity-proof-result-not-accepted', {
+        duration: actualLostTicks,
+        task: { id: this.currentTask.id },
+      });
+
       if (workingTicks >= 1 && this.currentInterval.startedAt) {
         const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
         await this.captureCurrentInterval(
