@@ -54,7 +54,7 @@ const makeWaylandScreenshot = () =>
     execFile(
       'python3',
       [scriptPath],
-      { timeout: 15_000, encoding: 'utf8', env: childEnv },
+      { timeout: 15_000, encoding: 'utf8', env: childEnv, maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           const msg = stderr ? stderr.trim() : err.message;
