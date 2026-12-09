@@ -1,4 +1,4 @@
-const { app, Notification } = require('electron');
+const { app, Notification, powerMonitor } = require('electron');
 const tracker = require('../base/task-tracker');
 const osIntegration = require('../base/os-integration');
 const translation = require('../base/translation');
@@ -15,6 +15,9 @@ class OsInactivityHandler {
 
     // Linux: persistent notification shown while proof is pending
     this._linuxInactivityNotify = null;
+
+    // Linux: task that was active when inactivity stopped the tracker
+    this._lastInactivityTask = null;
 
     tracker.on('activity-proof-request', () => {
 
@@ -155,6 +158,11 @@ class OsInactivityHandler {
         // (result === false means the user did not confirm activity in time)
         if (result === false) {
 
+          // Remember the task so we can offer to resume it on screen unlock
+          this._lastInactivityTask = tracker.currentTask
+            ? { id: tracker.currentTask.id, name: tracker.currentTask.name }
+            : null;
+
           const notify = new Notification({
             title: translation.translate('Cattr'),
             body: translation.translate('Tracker was stopped due to inactivity!'),
@@ -167,6 +175,37 @@ class OsInactivityHandler {
       }
 
     });
+
+    // On Linux: when the screen is unlocked after an inactivity stop,
+    // offer to resume tracking for the same task.
+    if (process.platform === 'linux') {
+
+      powerMonitor.on('unlock-screen', () => {
+
+        if (tracker.active || !this._lastInactivityTask)
+          return;
+
+        const task = this._lastInactivityTask;
+        this._lastInactivityTask = null;
+
+        const notify = new Notification({
+          title: translation.translate('Cattr'),
+          body: `${translation.translate('Resume tracking')} "${task.name}"?`,
+          urgency: 'normal',
+        });
+
+        notify.on('click', () => {
+
+          tracker.start(task.id).catch(() => {});
+          osIntegration.windowFocus();
+
+        });
+
+        notify.show();
+
+      });
+
+    }
 
   }
 
