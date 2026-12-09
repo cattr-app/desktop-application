@@ -4,11 +4,10 @@ Capture a screenshot on GNOME/KDE Wayland without a screen flash.
 
 Strategy (tried in order):
   1. org.gnome.Shell.Screenshot with flash=False — silent, GNOME < 42 only.
-  2. org.freedesktop.portal.ScreenCast + PipeWire — silent, GNOME 42+, KDE 5.27+.
-     First run shows a one-time source-picker dialog; subsequent runs are silent
-     because the restore token lets the compositor auto-restore the selection.
-  3. org.freedesktop.portal.Screenshot — universal fallback; may cause a brief
-     compositor flash on some setups.
+  2. org.freedesktop.portal.Screenshot — silent on GNOME 42+; no session or
+     dialog needed; minor compositor effect on older setups.
+  3. org.freedesktop.portal.ScreenCast + PipeWire — last resort; first run
+     shows a source-picker dialog; subsequent runs silent via restore token.
 
 Dependencies:
   python3-dbus, python3-gi, gstreamer1.0-pipewire  (Ubuntu/Debian)
@@ -372,12 +371,12 @@ def main():
         try:
             b64 = capture_via_gnome_shell()
         except Exception:
-            # 2. PipeWire ScreenCast — silent, GNOME 42+, KDE, etc.
+            # 2. Screenshot portal — no dialog, no session, works silently on GNOME 42+
             try:
-                b64 = capture_via_screencast_portal()
-            except Exception:
-                # 3. Screenshot portal — universal fallback, may flash
                 b64 = capture_via_screenshot_portal()
+            except Exception:
+                # 3. PipeWire ScreenCast — requires one-time source-picker dialog
+                b64 = capture_via_screencast_portal()
         sys.stdout.write(b64)
         sys.stdout.flush()
         sys.exit(0)
