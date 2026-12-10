@@ -3,7 +3,6 @@ const TimeIntervalModel = require('../models').db.models.Interval;
 const Log = require('../utils/log');
 const OfflineMode = require('./offline-mode');
 const TaskTracker = require('./task-tracker');
-const { makeScreenshot } = require('../utils/screenshot');
 
 const log = new Log('DeferredHandler');
 
@@ -45,10 +44,6 @@ const deferredIntervalsPush = async () => {
 
     try {
 
-      // activity_fill must be a 0–1 fraction; clamp in case it was stored as percentage.
-      const rawActivity = rawInterval.systemActivity;
-      const activityFill = rawActivity > 1 ? rawActivity / 100 : rawActivity;
-
       /* eslint camelcase: 0 */
       const preparedInterval = {
 
@@ -57,7 +52,7 @@ const deferredIntervalsPush = async () => {
         start_at: rawInterval.startAt,
         end_at: rawInterval.endAt,
         user_id: rawInterval.userId,
-        activity_fill: activityFill,
+        activity_fill: rawInterval.systemActivity,
 
       };
 
@@ -67,15 +62,11 @@ const deferredIntervalsPush = async () => {
       if (rawInterval.keyboardActivity)
         preparedInterval.keyboard_fill = rawInterval.keyboardActivity;
 
-      // Use stored screenshot or capture a fresh one so the server's validation passes.
-      let screenshot = rawInterval.screenshot || null;
-      if (!screenshot) {
-        try {
-          screenshot = await makeScreenshot();
-        } catch (err) {
-          log.warning(`Could not capture screenshot for deferred interval ${rawInterval.id}, pushing without: ${err}`);
-        }
-      }
+      // Use only the screenshot that was stored with this interval.
+      // Taking a fresh screenshot here would bypass the user's screenshot policy and
+      // capture post-tracking desktop activity, so we replay exactly what was saved
+      // (which may intentionally be null when screenshots are disabled for the user).
+      const screenshot = rawInterval.screenshot || null;
 
       const res = await IntervalsController.pushTimeInterval(preparedInterval, screenshot);
 

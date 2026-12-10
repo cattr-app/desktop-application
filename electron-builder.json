@@ -59,6 +59,7 @@
   },
   "deb": {
     "depends": [
+      "default",
       "python3-dbus",
       "python3-gi",
       "gstreamer1.0-tools",

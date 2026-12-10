@@ -47,7 +47,11 @@ except ImportError as exc:
     sys.exit(2)
 
 SCREENSHOT_PORTAL_TIMEOUT_MS = 12_000   # 12 s for the Screenshot portal
-SCREENCAST_PORTAL_TIMEOUT_MS = 30_000   # 30 s — user may need to pick a source
+# 15 s is enough for automated session restore (no source picker); first-time
+# source selection is only needed once — after that the restore token is used.
+# Keeping this below (Node timeout − GStreamer budget) leaves room for the
+# Screenshot portal fallback to complete before the parent process is killed.
+SCREENCAST_PORTAL_TIMEOUT_MS = 15_000
 
 # Must be set before any SessionBus() calls
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)

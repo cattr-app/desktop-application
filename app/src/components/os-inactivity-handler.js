@@ -154,23 +154,45 @@ class OsInactivityHandler {
 
         }
 
-        // Show a follow-up notice only when the tracker was actually stopped
-        // (result === false means the user did not confirm activity in time)
-        if (result === false) {
+        // No stopped notice here — we can't distinguish an inactivity stop from a
+        // manual stop that happened while proof was pending.  The notice is shown
+        // in the activity-proof-result-not-accepted handler instead.
 
-          // Remember the task so we can offer to resume it on screen unlock
-          this._lastInactivityTask = tracker.currentTask
-            ? { id: tracker.currentTask.id, name: tracker.currentTask.name }
-            : null;
+      }
 
-          const notify = new Notification({
-            title: translation.translate('Cattr'),
-            body: translation.translate('Tracker was stopped due to inactivity!'),
-            silent: false,
-          });
-          notify.show();
+    });
 
-        }
+    // Show the "stopped due to inactivity" notice only for genuine inactivity
+    // stops.  Using this event (rather than checking result===false in the
+    // activity-proof-result handler) ensures we don't fire a false notice when
+    // the user manually stopped tracking while proof was pending.
+    // The task name comes from the event payload because tracker.currentTask
+    // is cleared by stop() before most async listeners run.
+    tracker.on('activity-proof-result-not-accepted', ({ task }) => {
+
+      if (process.platform === 'darwin') {
+
+        const notify = new Notification({
+          title: translation.translate('Cattr'),
+          body: translation.translate('Tracker was stopped due to inactivity!'),
+          silent: false,
+          hasReply: false,
+          closeButtonText: translation.translate('Close'),
+        });
+        notify.show();
+
+      } else if (process.platform === 'linux') {
+
+        this._lastInactivityTask = task && task.name
+          ? { id: task.id, name: task.name }
+          : null;
+
+        const notify = new Notification({
+          title: translation.translate('Cattr'),
+          body: translation.translate('Tracker was stopped due to inactivity!'),
+          silent: false,
+        });
+        notify.show();
 
       }
 

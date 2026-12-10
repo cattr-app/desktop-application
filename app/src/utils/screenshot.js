@@ -62,6 +62,10 @@ const _ensureDaemon = () => {
     _daemon = proc;
     _daemonReady = false;
 
+    // Tracks whether the startup promise has already been settled (resolved or
+    // rejected) so exit/error handlers don't reject an already-resolved promise.
+    let startupSettled = false;
+
     let lineBuffer = '';
 
     proc.stdout.on('data', chunk => {
@@ -75,9 +79,11 @@ const _ensureDaemon = () => {
         if (!_daemonReady) {
           if (line === 'READY') {
             _daemonReady = true;
+            startupSettled = true;
             resolve();
           } else if (line.startsWith('ERROR:')) {
             const err = new UIError(500, `Wayland daemon setup failed: ${line.slice(7)}`, 'WSCR010');
+            startupSettled = true;
             _daemonReadyPromise = null;
             reject(err);
           }
@@ -102,10 +108,16 @@ const _ensureDaemon = () => {
     });
 
     proc.on('exit', (code, signal) => {
+      // Ignore exit from a replaced daemon — only the current daemon owns module state.
+      if (proc !== _daemon) return;
       log.debug(`wayland-capture daemon exited (code=${code}, signal=${signal})`);
       _daemon = null;
       _daemonReady = false;
       _daemonReadyPromise = null;
+      if (!startupSettled) {
+        startupSettled = true;
+        reject(new UIError(500, `Wayland daemon exited before READY (code=${code})`, 'WSCR016'));
+      }
       if (_pendingCapture) {
         const { reject: rej } = _pendingCapture;
         _pendingCapture = null;
@@ -114,10 +126,15 @@ const _ensureDaemon = () => {
     });
 
     proc.on('error', err => {
+      if (proc !== _daemon) return;
       log.error('WSCR013', `Failed to spawn wayland-capture daemon: ${err.message}`, true);
       _daemon = null;
       _daemonReady = false;
       _daemonReadyPromise = null;
+      if (!startupSettled) {
+        startupSettled = true;
+        reject(new UIError(500, `Wayland daemon spawn error: ${err.message}`, 'WSCR013'));
+      }
       if (_pendingCapture) {
         const { reject: rej } = _pendingCapture;
         _pendingCapture = null;
@@ -194,7 +211,7 @@ const makeWaylandScreenshotSingleShot = () =>
     execFile(
       'python3',
       [_scriptPath()],
-      { timeout: 30_000, encoding: 'utf8', env: _childEnv(), maxBuffer: 20 * 1024 * 1024 },
+      { timeout: 50_000, encoding: 'utf8', env: _childEnv(), maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           const msg = stderr ? stderr.trim() : err.message;

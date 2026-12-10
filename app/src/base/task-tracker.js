@@ -262,7 +262,7 @@ class TaskTracker extends EventEmitter {
         log.debug('Activity is not confirmed via interactive popup, stopping tracker');
         this.emit('activity-proof-result-not-accepted', {
           duration: actualLostTicks,
-          task: { id: this.currentTask.id },
+          task: { id: this.currentTask.id, name: this.currentTask.name },
         });
 
         if (workingTicks >= 60 && this.currentInterval.startedAt) {
@@ -295,8 +295,10 @@ class TaskTracker extends EventEmitter {
       this.emit('tick', this.currentTaskTimeTrackedToday);
       this.emit('tick-relative', this.ticker.ticks);
 
-      // Dispatch interval capture transactional event, if it is the right time
-      if (this.ticker.ticks === this.captureInterval)
+      // Dispatch interval capture transactional event, if it is the right time.
+      // Using >= instead of === so that a mid-session captureInterval reduction
+      // (from a user settings change) still fires the next capture on time.
+      if (this.ticker.ticks >= this.captureInterval)
         this.emit('interval-capture');
 
     });
