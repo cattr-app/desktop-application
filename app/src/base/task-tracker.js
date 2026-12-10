@@ -266,6 +266,10 @@ class TaskTracker extends EventEmitter {
           task: { id: this.currentTask.id, name: this.currentTask.name },
         });
 
+        // Stop the ticker before awaiting the partial capture so no concurrent
+        // interval-capture event fires while the network request is in flight.
+        this.ticker.stop(true);
+
         if (workingTicks >= 1 && this.currentInterval.startedAt) {
           const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
           await this.captureCurrentInterval(
