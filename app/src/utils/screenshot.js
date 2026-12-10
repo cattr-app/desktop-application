@@ -1,5 +1,5 @@
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { router } = require('../routes');
 const Log = require('./log');
 const { UIError } = require('./errors');
@@ -16,45 +16,185 @@ const isLinuxWayland = () =>
   (Boolean(process.env.WAYLAND_DISPLAY) ||
     process.env.XDG_SESSION_TYPE === 'wayland');
 
+const _scriptPath = () =>
+  path.join(
+    __dirname.replace(/(^|[/\\])app\.asar([/\\]|$)/, '$1app.asar.unpacked$2'),
+    'wayland-capture.py',
+  );
+
+const _childEnv = () => {
+  const env = {
+    ...process.env,
+    WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY || 'wayland-0',
+    XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE || 'wayland',
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || '',
+    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`,
+    HOME: process.env.HOME || '',
+    PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.GDK_BACKEND;
+  return env;
+};
+
+// ── Persistent daemon state ───────────────────────────────────────────────────
+
+let _daemon = null;          // child_process.ChildProcess | null
+let _daemonReady = false;    // true once the daemon wrote "READY"
+let _daemonReadyPromise = null;
+let _pendingCapture = null;  // { resolve, reject } for the in-flight capture
+
 /**
- * Capture a screenshot via the XDG Desktop Portal (Wayland).
- * Spawns the bundled Python helper which uses org.freedesktop.portal.Screenshot
- * and returns a base64-encoded JPEG via stdout.
+ * Spawn the wayland-capture.py daemon and wait for it to signal "READY".
+ * Idempotent — if a daemon is already running, returns immediately.
+ */
+const _ensureDaemon = () => {
+  if (_daemon && _daemonReady) return _daemonReadyPromise;
+
+  if (_daemonReadyPromise) return _daemonReadyPromise;
+
+  _daemonReadyPromise = new Promise((resolve, reject) => {
+    const proc = spawn('python3', [_scriptPath(), '--daemon'], {
+      env: _childEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    _daemon = proc;
+    _daemonReady = false;
+
+    let lineBuffer = '';
+
+    proc.stdout.on('data', chunk => {
+      lineBuffer += chunk.toString();
+      const lines = lineBuffer.split('\n');
+      lineBuffer = lines.pop(); // keep incomplete last line
+
+      for (const line of lines) {
+        if (!line) continue;
+
+        if (!_daemonReady) {
+          if (line === 'READY') {
+            _daemonReady = true;
+            resolve();
+          } else if (line.startsWith('ERROR:')) {
+            const err = new UIError(500, `Wayland daemon setup failed: ${line.slice(7)}`, 'WSCR010');
+            _daemonReadyPromise = null;
+            reject(err);
+          }
+          continue;
+        }
+
+        // Daemon is ready — this line is a capture response
+        if (_pendingCapture) {
+          const { resolve: res, reject: rej } = _pendingCapture;
+          _pendingCapture = null;
+          if (line.startsWith('ERROR:')) {
+            rej(new UIError(500, `Wayland daemon capture failed: ${line.slice(7)}`, 'WSCR011'));
+          } else {
+            res(Buffer.from(line, 'base64'));
+          }
+        }
+      }
+    });
+
+    proc.stderr.on('data', chunk => {
+      log.debug(`wayland-capture daemon stderr: ${chunk.toString().trim()}`);
+    });
+
+    proc.on('exit', (code, signal) => {
+      log.debug(`wayland-capture daemon exited (code=${code}, signal=${signal})`);
+      _daemon = null;
+      _daemonReady = false;
+      _daemonReadyPromise = null;
+      if (_pendingCapture) {
+        const { reject: rej } = _pendingCapture;
+        _pendingCapture = null;
+        rej(new UIError(500, 'Wayland daemon exited unexpectedly', 'WSCR012'));
+      }
+    });
+
+    proc.on('error', err => {
+      log.error('WSCR013', `Failed to spawn wayland-capture daemon: ${err.message}`, true);
+      _daemon = null;
+      _daemonReady = false;
+      _daemonReadyPromise = null;
+      if (_pendingCapture) {
+        const { reject: rej } = _pendingCapture;
+        _pendingCapture = null;
+        rej(new UIError(500, `Wayland daemon spawn error: ${err.message}`, 'WSCR013'));
+      }
+    });
+  });
+
+  return _daemonReadyPromise;
+};
+
+/**
+ * Stop the persistent daemon cleanly (call when tracking stops).
+ */
+const stopWaylandDaemon = () => {
+  if (!_daemon) return;
+  try {
+    _daemon.stdin.write('quit\n');
+    _daemon.stdin.end();
+  } catch (_) {
+    _daemon.kill();
+  }
+  _daemon = null;
+  _daemonReady = false;
+  _daemonReadyPromise = null;
+};
+
+/**
+ * Capture a screenshot via the persistent Wayland daemon.
+ * Falls back to single-shot if the daemon can't be started.
  * @returns {Promise<Buffer>} JPEG image buffer
  */
-const makeWaylandScreenshot = () =>
+const makeWaylandScreenshot = async () => {
+  const timeStart = Date.now();
+
+  try {
+    await _ensureDaemon();
+  } catch (daemonErr) {
+    log.warning(`Wayland daemon unavailable (${daemonErr.message}), falling back to single-shot`);
+    return makeWaylandScreenshotSingleShot();
+  }
+
+  return new Promise((resolve, reject) => {
+    if (_pendingCapture) {
+      // Another capture is already in flight — wait for the daemon to be free.
+      // For simplicity, fall back to single-shot rather than queuing.
+      reject(new UIError(500, 'Wayland daemon is busy', 'WSCR014'));
+      return;
+    }
+    _pendingCapture = { resolve, reject };
+    try {
+      _daemon.stdin.write('capture\n');
+    } catch (err) {
+      _pendingCapture = null;
+      reject(new UIError(500, `Failed to send capture request: ${err.message}`, 'WSCR015'));
+    }
+  }).catch(async err => {
+    log.warning(`Daemon capture failed (${err.message}), falling back to single-shot`);
+    return makeWaylandScreenshotSingleShot();
+  }).then(buf => {
+    log.debug(`Wayland screenshot (daemon) captured in ${Date.now() - timeStart}ms`);
+    return buf;
+  });
+};
+
+/**
+ * Single-shot fallback: spawn wayland-capture.py once per screenshot.
+ * Causes the GNOME recording indicator to flash on each call.
+ * @returns {Promise<Buffer>} JPEG image buffer
+ */
+const makeWaylandScreenshotSingleShot = () =>
   new Promise((resolve, reject) => {
-    // wayland-capture.py must live outside the asar archive so Python can read it.
-    // Electron-builder's asarUnpack puts it in app.asar.unpacked at the same relative path.
-    const scriptPath = path.join(
-      __dirname.replace(/(^|[/\\])app\.asar([/\\]|$)/, '$1app.asar.unpacked$2'),
-      'wayland-capture.py',
-    );
     const timeStart = Date.now();
-
-    // Pass critical session env vars explicitly — Electron can strip or modify
-    // them for child processes (e.g. GDK_BACKEND=x11 or cleared WAYLAND_DISPLAY).
-    const childEnv = {
-      ...process.env,
-      // Guarantee the Wayland socket is visible to the child
-      WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY || 'wayland-0',
-      XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE || 'wayland',
-      // DBus session socket — required for portal calls
-      DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || '',
-      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`,
-      HOME: process.env.HOME || '',
-      PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      // Remove any Electron-specific vars that might confuse GTK/GLib/DBus
-      ELECTRON_RUN_AS_NODE: undefined,
-      GDK_BACKEND: undefined,
-    };
-    // Drop undefined keys (can't pass undefined to child env)
-    Object.keys(childEnv).forEach(k => { if (childEnv[k] === undefined) delete childEnv[k]; });
-
     execFile(
       'python3',
-      [scriptPath],
-      { timeout: 30_000, encoding: 'utf8', env: childEnv, maxBuffer: 20 * 1024 * 1024 },
+      [_scriptPath()],
+      { timeout: 30_000, encoding: 'utf8', env: _childEnv(), maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           const msg = stderr ? stderr.trim() : err.message;
@@ -70,7 +210,7 @@ const makeWaylandScreenshot = () =>
           return;
         }
 
-        log.debug(`Wayland screenshot captured in ${Date.now() - timeStart}ms`);
+        log.debug(`Wayland screenshot (single-shot) captured in ${Date.now() - timeStart}ms`);
         resolve(Buffer.from(b64, 'base64'));
       },
     );
@@ -103,9 +243,9 @@ const makeScreenshotMockup = () => new Promise(resolve => {
 const makeScreenshot = () => {
 
   // On Linux Wayland, desktopCapturer produces black frames.
-  // Use the XDG Desktop Portal instead (same approach as Hubstaff).
+  // Use the persistent daemon (keeps session open → no per-capture blink) or
+  // fall back to single-shot XDG portal if the daemon is unavailable.
   if (isLinuxWayland()) {
-    log.debug('Wayland session detected — using XDG Desktop Portal for screenshot');
     return makeWaylandScreenshot();
   }
 
@@ -152,3 +292,4 @@ const makeScreenshot = () => {
  * Screenshot capturing function
  */
 module.exports.makeScreenshot = (process.env.AT_MOCK_SCR === 'yes') ? makeScreenshotMockup : makeScreenshot;
+module.exports.stopWaylandDaemon = stopWaylandDaemon;

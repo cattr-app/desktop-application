@@ -144,6 +144,15 @@ class TaskTracker extends EventEmitter {
     this._activityProofStartedAt = 0;
 
     /**
+     * Guard flag to prevent re-entrant handling of activity-proof-result.
+     * Both the backend timeout and the renderer countdown can fire the event
+     * at nearly the same time; without this guard the async handler would run
+     * twice and emit tickDecrement twice.
+     * @type {Boolean}
+     */
+    this._activityProofHandling = false;
+
+    /**
      * Identifier of timer, responsible for negative prove result of activity popup
      * @type {Number|null}
      */
@@ -192,60 +201,85 @@ class TaskTracker extends EventEmitter {
      */
     this.on('activity-proof-result', async result => {
 
-      // Disarm kill-switch/timeout keeper of this prove request
-      if (this.activityProofTimeoutTimerId) {
-
-        clearTimeout(this.activityProofTimeoutTimerId);
-        this.activityProofTimeoutTimerId = null;
-
-      }
-
-      // Soft-fail if tracker is not active
-      if (!this.active)
+      // Prevent double-handling: both the backend timeout and the renderer's
+      // countdown watcher can fire this event at nearly the same moment.
+      // Without this guard the async handler would run twice, emitting
+      // activity-proof-result-not-accepted (and therefore tickDecrement) twice.
+      if (this._activityProofHandling) {
+        log.debug('Ignored duplicate activity-proof-result event');
         return;
-
-      // Keep tracking, if request has been proven
-      if (result) {
-
-        // Dispatch activity proven event
-        log.debug('Activity proven by interactive popup');
-        this.emit('activity-proof-result-accepted', true);
-
-        // Start inactivity detection
-        this.startInactivityDetection();
-        return;
-
       }
+      this._activityProofHandling = true;
 
-      // Calculate dead time (idle + popup elapsed) BEFORE emitting the event so
-      // the renderer receives the correct lost amount. Using actual popup elapsed
-      // time avoids over-deducting when the user clicks before the countdown ends.
-      const actualProofSecs = this._activityProofStartedAt
-        ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
-        : this.activityProofDuration;
-      const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
-      const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
-      // Pass only the truly discarded ticks (idle + popup) so the renderer
-      // subtracts the right amount and shows the correct main-timer total.
-      const actualLostTicks = this.ticker.ticks - workingTicks;
+      try {
 
-      log.debug('Activity is not confirmed via interactive popup, stopping tracker');
-      this.emit('activity-proof-result-not-accepted', {
-        duration: actualLostTicks,
-        task: { id: this.currentTask.id },
-      });
+        // Disarm kill-switch/timeout keeper of this prove request
+        if (this.activityProofTimeoutTimerId) {
 
-      if (workingTicks >= 1 && this.currentInterval.startedAt) {
-        const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
-        await this.captureCurrentInterval(
-          workingTicks,
-          this.currentInterval.startedAt,
-          workingEndAt,
-        ).catch(err => log.error('Failed to push partial interval before inactivity stop', err));
+          clearTimeout(this.activityProofTimeoutTimerId);
+          this.activityProofTimeoutTimerId = null;
+
+        }
+
+        // Soft-fail if tracker is not active
+        if (!this.active)
+          return;
+
+        // Keep tracking, if request has been proven
+        if (result) {
+
+          // Dispatch activity proven event
+          log.debug('Activity proven by interactive popup');
+          this.emit('activity-proof-result-accepted', true);
+
+          // Re-read user settings so a changed inactivity timeout takes effect
+          // immediately after the popup, without requiring a tracker restart.
+          Authentication.getCurrentUser(true)
+            .then(user => {
+              this.inactivityTimeLimit = user.inactivityTimeout * 60;
+              this.captureInterval = user.screenshotsInterval * 60;
+            })
+            .catch(() => {});
+
+          // Start inactivity detection
+          this.startInactivityDetection();
+          return;
+
+        }
+
+        // Calculate dead time (idle + popup elapsed) BEFORE emitting the event so
+        // the renderer receives the correct lost amount. Using actual popup elapsed
+        // time avoids over-deducting when the user clicks before the countdown ends.
+        const actualProofSecs = this._activityProofStartedAt
+          ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
+          : this.activityProofDuration;
+        const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
+        const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
+        // Pass only the truly discarded ticks (idle + popup) so the renderer
+        // subtracts the right amount and shows the correct main-timer total.
+        const actualLostTicks = this.ticker.ticks - workingTicks;
+
+        log.debug('Activity is not confirmed via interactive popup, stopping tracker');
+        this.emit('activity-proof-result-not-accepted', {
+          duration: actualLostTicks,
+          task: { id: this.currentTask.id },
+        });
+
+        if (workingTicks >= 60 && this.currentInterval.startedAt) {
+          const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
+          await this.captureCurrentInterval(
+            workingTicks,
+            this.currentInterval.startedAt,
+            workingEndAt,
+          ).catch(err => log.error('Failed to push partial interval before inactivity stop', err));
+        }
+
+        // Stopping the tracker (without pushing an additional interval)
+        await this.stop(false);
+
+      } finally {
+        this._activityProofHandling = false;
       }
-
-      // Stopping the tracker (without pushing an additional interval)
-      await this.stop(false);
 
     });
 
@@ -650,6 +684,10 @@ class TaskTracker extends EventEmitter {
       this.activityProofTimeoutTimerId = null;
 
     }
+
+    // Release the persistent Wayland ScreenCast session so the recording
+    // indicator disappears when tracking stops.
+    Screenshot.stopWaylandDaemon();
 
     // Emit transactional event
     if (emitEvent)

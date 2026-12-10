@@ -38,14 +38,17 @@ const deferredIntervalsPush = async () => {
 
   }
 
-  // Catching all the deferred intervals errors
-  try {
+  // Iterating over deferred intervals — each is wrapped in its own try/catch so
+  // a single bad interval does not abort the rest of the queue.
+  // eslint-disable-next-line no-restricted-syntax
+  for await (const rawInterval of deferredIntervals) {
 
-    // Iterating over deferred intervals
-    // eslint-disable-next-line no-restricted-syntax
-    for await (const rawInterval of deferredIntervals) {
+    try {
 
-      // Prepare interval structure
+      // activity_fill must be a 0–1 fraction; clamp in case it was stored as percentage.
+      const rawActivity = rawInterval.systemActivity;
+      const activityFill = rawActivity > 1 ? rawActivity / 100 : rawActivity;
+
       /* eslint camelcase: 0 */
       const preparedInterval = {
 
@@ -54,7 +57,7 @@ const deferredIntervalsPush = async () => {
         start_at: rawInterval.startAt,
         end_at: rawInterval.endAt,
         user_id: rawInterval.userId,
-        activity_fill: rawInterval.systemActivity,
+        activity_fill: activityFill,
 
       };
 
@@ -64,62 +67,62 @@ const deferredIntervalsPush = async () => {
       if (rawInterval.keyboardActivity)
         preparedInterval.keyboard_fill = rawInterval.keyboardActivity;
 
-      // Push deferred interval — use stored screenshot or capture a fresh one.
-      // Intervals queued without a screenshot (e.g. when capture failed) need a
-      // new screenshot so the server's validation passes.
+      // Use stored screenshot or capture a fresh one so the server's validation passes.
       let screenshot = rawInterval.screenshot || null;
       if (!screenshot) {
         try {
           screenshot = await makeScreenshot();
         } catch (err) {
-          log.warning(`Could not capture screenshot for deferred interval, pushing without: ${err}`);
+          log.warning(`Could not capture screenshot for deferred interval ${rawInterval.id}, pushing without: ${err}`);
         }
       }
 
-      let res = null;
-      res = await IntervalsController.pushTimeInterval(preparedInterval, screenshot);
+      const res = await IntervalsController.pushTimeInterval(preparedInterval, screenshot);
 
       log.debug(`Deferred interval (${res.response.data.id}) has been pushed`);
 
-      // Update interval status
       rawInterval.synced = true;
       rawInterval.remoteId = res.response.data.id;
       await rawInterval.save();
 
-      // Will trigger 'Not Synced Intervals' count
-      TaskTracker.emit('interval-pushed', {
-        deferred: true
-      });
+      TaskTracker.emit('interval-pushed', { deferred: true });
 
-      // Remove old intervals from queue
       await IntervalsController.reduceSyncedIntervalQueue();
 
+    } catch (error) {
+
+      // Network error — trigger offline mode and abort the rest of the queue.
+      if (error.isNetworkError) {
+
+        OfflineMode.trigger();
+        threadLock = false;
+        return;
+
+      }
+
+      // Server permanently rejected this interval (bad data).
+      // Remove it so the "Not synced" counter stays accurate.
+      if (error.isApiError && error.statusCode === 422) {
+
+        await rawInterval.destroy();
+        log.warning(`Permanently removed invalid interval ${rawInterval.id}: ${error.code} — ${error.message}`);
+        TaskTracker.emit('interval-pushed', { deferred: true });
+
+      } else {
+
+        // Transient or unknown error — leave in queue and retry next cycle.
+        const status = error.statusCode || 'unknown';
+        const code = error.code || '';
+        const msg = error.message || String(error);
+        log.warning(`Skipping deferred interval ${rawInterval.id}: HTTP ${status} ${code} — ${msg}`);
+
+      }
+
     }
-
-    // That's all
-    log.debug('Deferred screenshots queue is empty, nice work');
-
-  } catch (error) {
-
-    // Handle connectivity errors
-    if (error.request && !error.response) {
-
-      // Trigger offline mode then exit
-      OfflineMode.trigger();
-
-      // Unlocking thread
-      threadLock = false;
-
-      // Ignore this error
-      return;
-
-    }
-
-    // Log other errors
-    log.warning(`Error occured during deferred intervals push: ${error}`);
-    throw error;
 
   }
+
+  log.debug('Deferred screenshots queue is empty, nice work');
 
   // Unlocking thread
   threadLock = false;
