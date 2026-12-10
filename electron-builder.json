@@ -55,7 +55,9 @@
       "Type": "Application",
       "Keywords": "time;tracker;cattr;tracking;",
       "MimeType": "x-scheme-handler/cattr;"
-    },
+    }
+  },
+  "deb": {
     "depends": [
       "python3-dbus",
       "python3-gi",

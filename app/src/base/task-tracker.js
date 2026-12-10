@@ -37,7 +37,7 @@ const _waylandIdleScript = path.join(
 
 const _isLinuxWayland = () =>
   process.platform === 'linux' &&
-  (process.env.WAYLAND_DISPLAY !== undefined || process.env.XDG_SESSION_TYPE === 'wayland');
+  (Boolean(process.env.WAYLAND_DISPLAY) || process.env.XDG_SESSION_TYPE === 'wayland');
 
 /**
  * Return idle time in seconds using Mutter's IdleMonitor DBus API via Python.

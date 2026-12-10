@@ -41,7 +41,8 @@ try:
 except ImportError as exc:
     sys.stderr.write(
         f"Missing Python dependency: {exc}\n"
-        "Install with: sudo apt install python3-dbus python3-gi gir1.2-glib-2.0\n"
+        "Install with: sudo apt install python3-dbus python3-gi gir1.2-glib-2.0 "
+        "gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-pipewire\n"
     )
     sys.exit(2)
 
