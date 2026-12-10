@@ -236,6 +236,7 @@ class TaskTracker extends EventEmitter {
           // immediately after the popup, without requiring a tracker restart.
           Authentication.getCurrentUser(true)
             .then(user => {
+              if (!this.active) return; // tracking stopped before response arrived
               this.inactivityTimeLimit = user.inactivityTimeout * 60;
               this.captureInterval = user.screenshotsInterval * 60;
             })
@@ -298,7 +299,8 @@ class TaskTracker extends EventEmitter {
       // Dispatch interval capture transactional event, if it is the right time.
       // Using >= instead of === so that a mid-session captureInterval reduction
       // (from a user settings change) still fires the next capture on time.
-      if (this.ticker.ticks >= this.captureInterval)
+      // Guard captureInterval > 0 so a zero/null value doesn't fire every tick.
+      if (this.captureInterval > 0 && this.ticker.ticks >= this.captureInterval)
         this.emit('interval-capture');
 
     });

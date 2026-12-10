@@ -74,7 +74,15 @@ const deferredIntervalsPush = async () => {
 
       rawInterval.synced = true;
       rawInterval.remoteId = res.response.data.id;
-      await rawInterval.save();
+
+      // The push already succeeded — guard against a failed save causing the
+      // row to stay unsynced and be re-uploaded on the next cycle.
+      try {
+        await rawInterval.save();
+      } catch (saveErr) {
+        log.warning(`Could not mark interval ${rawInterval.id} synced; deleting to prevent duplicate upload: ${saveErr}`);
+        await rawInterval.destroy().catch(() => {});
+      }
 
       TaskTracker.emit('interval-pushed', { deferred: true });
 

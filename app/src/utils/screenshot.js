@@ -69,6 +69,8 @@ const _ensureDaemon = () => {
     let lineBuffer = '';
 
     proc.stdout.on('data', chunk => {
+      // Ignore stdout from a daemon that has already been replaced.
+      if (proc !== _daemon) return;
       lineBuffer += chunk.toString();
       const lines = lineBuffer.split('\n');
       lineBuffer = lines.pop(); // keep incomplete last line
@@ -151,6 +153,12 @@ const _ensureDaemon = () => {
  */
 const stopWaylandDaemon = () => {
   if (!_daemon) return;
+  // Reject any in-flight capture so its caller doesn't hang after the daemon stops.
+  if (_pendingCapture) {
+    const { reject: rej } = _pendingCapture;
+    _pendingCapture = null;
+    rej(new UIError(500, 'Wayland daemon stopped', 'WSCR017'));
+  }
   try {
     _daemon.stdin.write('quit\n');
     _daemon.stdin.end();
