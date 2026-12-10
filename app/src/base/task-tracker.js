@@ -266,7 +266,7 @@ class TaskTracker extends EventEmitter {
           task: { id: this.currentTask.id, name: this.currentTask.name },
         });
 
-        if (workingTicks >= 60 && this.currentInterval.startedAt) {
+        if (workingTicks >= 1 && this.currentInterval.startedAt) {
           const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
           await this.captureCurrentInterval(
             workingTicks,
