@@ -124,19 +124,6 @@ class OsInactivityHandler {
 
         }
 
-        if (!result) {
-
-          const notify = new Notification({
-            title: translation.translate('Cattr'),
-            body: translation.translate('Tracker was stopped due to inactivity!'),
-            silent: false,
-            hasReply: false,
-            closeButtonText: translation.translate('Close'),
-          });
-          notify.show();
-
-        }
-
         if (this._macBounceId && app.dock && app.dock.cancelBounce) {
 
           app.dock.cancelBounce(this._macBounceId);
