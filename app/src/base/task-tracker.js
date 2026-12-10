@@ -272,11 +272,16 @@ class TaskTracker extends EventEmitter {
 
         if (workingTicks >= 1 && this.currentInterval.startedAt) {
           const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
-          await this.captureCurrentInterval(
-            workingTicks,
-            this.currentInterval.startedAt,
-            workingEndAt,
-          ).catch(err => log.error('Failed to push partial interval before inactivity stop', err));
+          // Bound the upload: a server that accepts the connection but never responds
+          // would otherwise leave stop(false) pending forever. If we time out, the
+          // in-flight request continues in background — if the server eventually
+          // responds the interval is saved; if the connection later fails, the SDK's
+          // own error path triggers backupInterval for a deferred retry.
+          const captureOrTimeout = Promise.race([
+            this.captureCurrentInterval(workingTicks, this.currentInterval.startedAt, workingEndAt),
+            new Promise(resolve => setTimeout(resolve, 30_000)),
+          ]);
+          await captureOrTimeout.catch(err => log.error('Failed to push partial interval before inactivity stop', err));
         }
 
         // Stopping the tracker (without pushing an additional interval)

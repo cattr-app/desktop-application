@@ -66,6 +66,18 @@ const _ensureDaemon = () => {
     // rejected) so exit/error handlers don't reject an already-resolved promise.
     let startupSettled = false;
 
+    // Readiness deadline: if the daemon starts but never sends READY or ERROR:
+    // (e.g., the portal permission dialog is dismissed silently), reject so the
+    // caller can fall back to single-shot instead of hanging indefinitely.
+    const readinessTimer = setTimeout(() => {
+      if (startupSettled) return;
+      startupSettled = true;
+      _daemonReadyPromise = null;
+      reject(new UIError(500, 'Wayland daemon did not send READY within timeout', 'WSCR018'));
+      // Leave the proc running briefly in case it recovers; it will be cleaned up
+      // the next time stopWaylandDaemon() is called or the proc exits naturally.
+    }, 20_000);
+
     let lineBuffer = '';
 
     proc.stdout.on('data', chunk => {
@@ -80,10 +92,12 @@ const _ensureDaemon = () => {
 
         if (!_daemonReady) {
           if (line === 'READY') {
+            clearTimeout(readinessTimer);
             _daemonReady = true;
             startupSettled = true;
             resolve();
           } else if (line.startsWith('ERROR:')) {
+            clearTimeout(readinessTimer);
             const err = new UIError(500, `Wayland daemon setup failed: ${line.slice(7)}`, 'WSCR010');
             startupSettled = true;
             _daemonReadyPromise = null;
@@ -112,6 +126,7 @@ const _ensureDaemon = () => {
     proc.on('exit', (code, signal) => {
       // Ignore exit from a replaced daemon — only the current daemon owns module state.
       if (proc !== _daemon) return;
+      clearTimeout(readinessTimer);
       log.debug(`wayland-capture daemon exited (code=${code}, signal=${signal})`);
       _daemon = null;
       _daemonReady = false;
@@ -129,6 +144,7 @@ const _ensureDaemon = () => {
 
     proc.on('error', err => {
       if (proc !== _daemon) return;
+      clearTimeout(readinessTimer);
       log.error('WSCR013', `Failed to spawn wayland-capture daemon: ${err.message}`, true);
       _daemon = null;
       _daemonReady = false;
