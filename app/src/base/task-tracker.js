@@ -721,11 +721,15 @@ class TaskTracker extends EventEmitter {
     if (!this.active || !this.currentTask)
       throw new UIError(500, 'Rejected interval capture due to stopped tracker');
 
+    // Snapshot the task now, before any await, so a concurrent stop() followed by
+    // a new task start cannot swap in a different task while this capture is in flight.
+    const capturedTask = this.currentTask;
+
     try {
 
       // Get properties of current user account
       const currentUser = await Authentication.getCurrentUser();
-      const currentTaskId = this.currentTask.id;
+      const currentTaskId = capturedTask.id;
       const currentTrackingFeatures = await trackingFeature.getCurrentFeatures() || [];
 
       // Get amount of ticks tracked
@@ -778,7 +782,7 @@ class TaskTracker extends EventEmitter {
       // Creating interval object
       const interval = {
 
-        task_id: this.currentTask.externalId,
+        task_id: capturedTask.externalId,
         start_at: startAt,
         end_at: endAt,
         user_id: currentUser.id,
@@ -789,17 +793,17 @@ class TaskTracker extends EventEmitter {
       };
 
       // Saving time interval
-      await TimeController.saveTrackedTime(this.currentTask.id, ticks);
+      await TimeController.saveTrackedTime(capturedTask.id, ticks);
       log.debug(`Track time is updated (+${ticks} ticks)`);
 
       // Creating screenshot, if screenshot capture enabled for this user account
       let intervalScreenshot = null;
-      const mustCapture = this.currentTask?.Project?.screenshotsState === ScreenshotsState.REQUIRED
-      const optionalCapture = this.currentTask?.Project?.screenshotsState === ScreenshotsState.OPTIONAL
+      const mustCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.REQUIRED
+      const optionalCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.OPTIONAL
       if (
         mustCapture
         || (optionalCapture && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
-        || (this.currentTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
+        || (capturedTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
       ) {
         try {
 

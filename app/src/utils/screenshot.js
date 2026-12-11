@@ -43,6 +43,7 @@ let _daemon = null;          // child_process.ChildProcess | null
 let _daemonReady = false;    // true once the daemon wrote "READY"
 let _daemonReadyPromise = null;
 let _pendingCapture = null;  // { resolve, reject } for the in-flight capture
+let _daemonReadyTimer = null; // module-level handle so stopWaylandDaemon can cancel it
 
 /**
  * Spawn the wayland-capture.py daemon and wait for it to signal "READY".
@@ -69,13 +70,14 @@ const _ensureDaemon = () => {
     // Readiness deadline: if the daemon starts but never sends READY or ERROR:
     // (e.g., the portal permission dialog is dismissed silently), reject so the
     // caller can fall back to single-shot instead of hanging indefinitely.
-    const readinessTimer = setTimeout(() => {
+    // Stored at module level so stopWaylandDaemon() can cancel it and prevent
+    // a stale WSCR018 rejection from triggering a post-stop single-shot capture.
+    _daemonReadyTimer = setTimeout(() => {
+      _daemonReadyTimer = null;
       if (startupSettled) return;
       startupSettled = true;
       _daemonReadyPromise = null;
       reject(new UIError(500, 'Wayland daemon did not send READY within timeout', 'WSCR018'));
-      // Leave the proc running briefly in case it recovers; it will be cleaned up
-      // the next time stopWaylandDaemon() is called or the proc exits naturally.
     }, 20_000);
 
     let lineBuffer = '';
@@ -92,12 +94,14 @@ const _ensureDaemon = () => {
 
         if (!_daemonReady) {
           if (line === 'READY') {
-            clearTimeout(readinessTimer);
+            clearTimeout(_daemonReadyTimer);
+            _daemonReadyTimer = null;
             _daemonReady = true;
             startupSettled = true;
             resolve();
           } else if (line.startsWith('ERROR:')) {
-            clearTimeout(readinessTimer);
+            clearTimeout(_daemonReadyTimer);
+            _daemonReadyTimer = null;
             const err = new UIError(500, `Wayland daemon setup failed: ${line.slice(7)}`, 'WSCR010');
             startupSettled = true;
             _daemonReadyPromise = null;
@@ -126,7 +130,8 @@ const _ensureDaemon = () => {
     proc.on('exit', (code, signal) => {
       // Ignore exit from a replaced daemon — only the current daemon owns module state.
       if (proc !== _daemon) return;
-      clearTimeout(readinessTimer);
+      clearTimeout(_daemonReadyTimer);
+      _daemonReadyTimer = null;
       log.debug(`wayland-capture daemon exited (code=${code}, signal=${signal})`);
       _daemon = null;
       _daemonReady = false;
@@ -144,7 +149,8 @@ const _ensureDaemon = () => {
 
     proc.on('error', err => {
       if (proc !== _daemon) return;
-      clearTimeout(readinessTimer);
+      clearTimeout(_daemonReadyTimer);
+      _daemonReadyTimer = null;
       log.error('WSCR013', `Failed to spawn wayland-capture daemon: ${err.message}`, true);
       _daemon = null;
       _daemonReady = false;
@@ -169,6 +175,12 @@ const _ensureDaemon = () => {
  */
 const stopWaylandDaemon = () => {
   if (!_daemon) return;
+  // Cancel the startup deadline so a stale WSCR018 rejection can't trigger a
+  // post-stop single-shot capture after the daemon is detached.
+  if (_daemonReadyTimer) {
+    clearTimeout(_daemonReadyTimer);
+    _daemonReadyTimer = null;
+  }
   // Reject any in-flight capture so its caller doesn't hang after the daemon stops.
   if (_pendingCapture) {
     const { reject: rej } = _pendingCapture;
