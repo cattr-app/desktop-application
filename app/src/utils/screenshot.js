@@ -44,6 +44,10 @@ let _daemonReady = false;    // true once the daemon wrote "READY"
 let _daemonReadyPromise = null;
 let _pendingCapture = null;  // { resolve, reject } for the in-flight capture
 let _daemonReadyTimer = null; // module-level handle so stopWaylandDaemon can cancel it
+let _cancelStartup = null;    // rejects the pending startup promise
+let _stopCount = 0;           // bumped on every stop, so older captures know they are cancelled
+
+const _cancelledError = () => new UIError(500, 'Wayland daemon stopped', 'WSCR017');
 
 /**
  * Spawn the wayland-capture.py daemon and wait for it to signal "READY".
@@ -66,6 +70,12 @@ const _ensureDaemon = () => {
     // Tracks whether the startup promise has already been settled (resolved or
     // rejected) so exit/error handlers don't reject an already-resolved promise.
     let startupSettled = false;
+
+    _cancelStartup = () => {
+      if (startupSettled) return;
+      startupSettled = true;
+      reject(_cancelledError());
+    };
 
     // Readiness deadline: if the daemon starts but never sends READY or ERROR:
     // (e.g., the portal permission dialog is dismissed silently), reject so the
@@ -174,6 +184,8 @@ const _ensureDaemon = () => {
  * Stop the persistent daemon cleanly (call when tracking stops).
  */
 const stopWaylandDaemon = () => {
+  // Cancel captures started before this stop, even if the daemon already exited.
+  _stopCount += 1;
   if (!_daemon) return;
   // Cancel the startup deadline so a stale WSCR018 rejection can't trigger a
   // post-stop single-shot capture after the daemon is detached.
@@ -181,11 +193,16 @@ const stopWaylandDaemon = () => {
     clearTimeout(_daemonReadyTimer);
     _daemonReadyTimer = null;
   }
+  // Settle a startup still waiting for READY, otherwise its capture never finishes.
+  if (_cancelStartup) {
+    _cancelStartup();
+    _cancelStartup = null;
+  }
   // Reject any in-flight capture so its caller doesn't hang after the daemon stops.
   if (_pendingCapture) {
     const { reject: rej } = _pendingCapture;
     _pendingCapture = null;
-    rej(new UIError(500, 'Wayland daemon stopped', 'WSCR017'));
+    rej(_cancelledError());
   }
   try {
     _daemon.stdin.write('quit\n');
@@ -201,17 +218,34 @@ const stopWaylandDaemon = () => {
 /**
  * Capture a screenshot via the persistent Wayland daemon.
  * Falls back to single-shot if the daemon can't be started.
+ * Rejects with WSCR017, without any fallback, if tracking stops meanwhile.
  * @returns {Promise<Buffer>} JPEG image buffer
  */
 const makeWaylandScreenshot = async () => {
   const timeStart = Date.now();
+  const stopCountAtStart = _stopCount;
+
+  const throwIfStopped = () => {
+    if (stopCountAtStart !== _stopCount) throw _cancelledError();
+  };
+
+  // An image taken after tracking stopped must not be requested or returned.
+  const fallbackToSingleShot = async () => {
+    throwIfStopped();
+    const buf = await makeWaylandScreenshotSingleShot();
+    throwIfStopped();
+    return buf;
+  };
 
   try {
     await _ensureDaemon();
   } catch (daemonErr) {
+    throwIfStopped();
     log.warning(`Wayland daemon unavailable (${daemonErr.message}), falling back to single-shot`);
-    return makeWaylandScreenshotSingleShot();
+    return fallbackToSingleShot();
   }
+
+  throwIfStopped();
 
   return new Promise((resolve, reject) => {
     if (_pendingCapture) {
@@ -228,8 +262,9 @@ const makeWaylandScreenshot = async () => {
       reject(new UIError(500, `Failed to send capture request: ${err.message}`, 'WSCR015'));
     }
   }).catch(async err => {
+    throwIfStopped();
     log.warning(`Daemon capture failed (${err.message}), falling back to single-shot`);
-    return makeWaylandScreenshotSingleShot();
+    return fallbackToSingleShot();
   }).then(buf => {
     log.debug(`Wayland screenshot (daemon) captured in ${Date.now() - timeStart}ms`);
     return buf;

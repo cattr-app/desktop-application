@@ -830,8 +830,15 @@ class TaskTracker extends EventEmitter {
 
         } catch (err) {
 
-          log.error('Error occured during screenshot capture for interval', err, true);
-          this.emit('screenshot-capture-failed', err);
+          // Cancelled by stopping the tracker, which is not a failure
+          if (err.errorId === 'WSCR017')
+            log.debug('Screenshot cancelled, since tracking has stopped');
+          else {
+
+            log.error('Error occured during screenshot capture for interval', err, true);
+            this.emit('screenshot-capture-failed', err);
+
+          }
 
         }
 
