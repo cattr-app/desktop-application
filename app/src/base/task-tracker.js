@@ -92,6 +92,13 @@ class TaskTracker extends EventEmitter {
     this.active = false;
 
     /**
+     * Identity of the current tracking session.
+     * Incremented when a session ends, so captures still in flight can detect it.
+     * @type {Number}
+     */
+    this.trackingSessionId = 0;
+
+    /**
      * Designated time counter (ticker)
      * @type {Ticker}
      */
@@ -677,6 +684,7 @@ class TaskTracker extends EventEmitter {
 
     // Move current task to previous, reset active flag
     this.setTrackerStatus(false);
+    this.trackingSessionId += 1;
     this.previousTask = this.currentTask;
     this.currentTask = null;
 
@@ -721,9 +729,11 @@ class TaskTracker extends EventEmitter {
     if (!this.active || !this.currentTask)
       throw new UIError(500, 'Rejected interval capture due to stopped tracker');
 
-    // Snapshot the task now, before any await, so a concurrent stop() followed by
-    // a new task start cannot swap in a different task while this capture is in flight.
+    // Snapshot the task and session now, before any await, so a concurrent stop()
+    // followed by a new task start cannot swap in a different one while this
+    // capture is in flight.
     const capturedTask = this.currentTask;
+    const capturedSessionId = this.trackingSessionId;
 
     try {
 
@@ -800,11 +810,18 @@ class TaskTracker extends EventEmitter {
       let intervalScreenshot = null;
       const mustCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.REQUIRED
       const optionalCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.OPTIONAL
-      if (
-        mustCapture
+      const screenshotAllowed = mustCapture
         || (optionalCapture && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
-        || (capturedTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
-      ) {
+        || (capturedTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'));
+
+      // The session may have ended during the awaits above. Never take a screenshot
+      // then (it would also restart the Wayland daemon), but still push the interval.
+      if (screenshotAllowed && capturedSessionId !== this.trackingSessionId) {
+
+        log.debug('Skipping screenshot, since its tracking session has ended');
+
+      } else if (screenshotAllowed) {
+
         try {
 
           // Capture screenshot in the soft-fail manner
