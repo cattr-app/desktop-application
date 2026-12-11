@@ -12,6 +12,10 @@
   ],
   "afterSign": "tools/macos-notarization.js",
   "asar": "true",
+  "asarUnpack": [
+    "app/src/utils/wayland-capture.py",
+    "app/src/utils/wayland-idle.py"
+  ],
   "directories": {
     "buildResources": "resources",
     "output": "target"
@@ -52,6 +56,28 @@
       "Keywords": "time;tracker;cattr;tracking;",
       "MimeType": "x-scheme-handler/cattr;"
     }
+  },
+  "deb": {
+    "depends": [
+      "libgtk-3-0",
+      "libnss3",
+      "libatk1.0-0",
+      "libatk-bridge2.0-0",
+      "libcups2",
+      "libdrm2",
+      "libgbm1",
+      "libasound2",
+      "libpangocairo-1.0-0",
+      "libxss1",
+      "libxtst6",
+      "libxrandr2",
+      "xdg-utils",
+      "python3-dbus",
+      "python3-gi",
+      "gstreamer1.0-tools",
+      "gstreamer1.0-plugins-good",
+      "gstreamer1.0-pipewire"
+    ]
   },
   "win": {
     "publisherName": "amazingcat LLC",

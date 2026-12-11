@@ -37,14 +37,13 @@ const deferredIntervalsPush = async () => {
 
   }
 
-  // Catching all the deferred intervals errors
-  try {
+  // Iterating over deferred intervals — each is wrapped in its own try/catch so
+  // a single bad interval does not abort the rest of the queue.
+  // eslint-disable-next-line no-restricted-syntax
+  for await (const rawInterval of deferredIntervals) {
 
-    // Iterating over deferred intervals
-    // eslint-disable-next-line no-restricted-syntax
-    for await (const rawInterval of deferredIntervals) {
+    try {
 
-      // Prepare interval structure
       /* eslint camelcase: 0 */
       const preparedInterval = {
 
@@ -63,55 +62,66 @@ const deferredIntervalsPush = async () => {
       if (rawInterval.keyboardActivity)
         preparedInterval.keyboard_fill = rawInterval.keyboardActivity;
 
-      // Push deferred interval
-      let res = null;
+      // Use only the screenshot that was stored with this interval.
+      // Taking a fresh screenshot here would bypass the user's screenshot policy and
+      // capture post-tracking desktop activity, so we replay exactly what was saved
+      // (which may intentionally be null when screenshots are disabled for the user).
+      const screenshot = rawInterval.screenshot || null;
 
-      if (rawInterval.screenshot)
-        res = await IntervalsController.pushTimeInterval(preparedInterval);
-      else
-        res = await IntervalsController.pushTimeInterval(preparedInterval, rawInterval.screenshot);
+      const res = await IntervalsController.pushTimeInterval(preparedInterval, screenshot);
 
       log.debug(`Deferred interval (${res.response.data.id}) has been pushed`);
 
-      // Update interval status
       rawInterval.synced = true;
       rawInterval.remoteId = res.response.data.id;
-      await rawInterval.save();
 
-      // Will trigger 'Not Synced Intervals' count
-      TaskTracker.emit('interval-pushed', {
-        deferred: true
-      });
+      // The push already succeeded — guard against a failed save causing the
+      // row to stay unsynced and be re-uploaded on the next cycle.
+      try {
+        await rawInterval.save();
+      } catch (saveErr) {
+        log.warning(`Could not mark interval ${rawInterval.id} synced; deleting to prevent duplicate upload: ${saveErr}`);
+        await rawInterval.destroy().catch(() => {});
+      }
 
-      // Remove old intervals from queue
+      TaskTracker.emit('interval-pushed', { deferred: true });
+
       await IntervalsController.reduceSyncedIntervalQueue();
 
+    } catch (error) {
+
+      // Network error — trigger offline mode and abort the rest of the queue.
+      if (error.isNetworkError) {
+
+        OfflineMode.trigger();
+        threadLock = false;
+        return;
+
+      }
+
+      // Server permanently rejected this interval (bad data).
+      // Remove it so the "Not synced" counter stays accurate.
+      if (error.isApiError && error.statusCode === 422) {
+
+        await rawInterval.destroy();
+        log.warning(`Permanently removed invalid interval ${rawInterval.id}: ${error.code} — ${error.message}`);
+        TaskTracker.emit('interval-pushed', { deferred: true });
+
+      } else {
+
+        // Transient or unknown error — leave in queue and retry next cycle.
+        const status = error.statusCode || 'unknown';
+        const code = error.code || '';
+        const msg = error.message || String(error);
+        log.warning(`Skipping deferred interval ${rawInterval.id}: HTTP ${status} ${code} — ${msg}`);
+
+      }
+
     }
-
-    // That's all
-    log.debug('Deferred screenshots queue is empty, nice work');
-
-  } catch (error) {
-
-    // Handle connectivity errors
-    if (error.request && !error.response) {
-
-      // Trigger offline mode then exit
-      OfflineMode.trigger();
-
-      // Unlocking thread
-      threadLock = false;
-
-      // Ignore this error
-      return;
-
-    }
-
-    // Log other errors
-    log.warning(`Error occured during deferred intervals push: ${error}`);
-    throw error;
 
   }
+
+  log.debug('Deferred screenshots queue is empty, nice work');
 
   // Unlocking thread
   threadLock = false;
@@ -121,3 +131,7 @@ const deferredIntervalsPush = async () => {
 // Push deferred intervals if connection is restored
 OfflineMode.on('connection-restored', deferredIntervalsPush);
 OfflineMode.once('connection-ok', deferredIntervalsPush);
+
+// Also retry the queue every 60 seconds so intervals queued due to screenshot
+// failures (not network failures) are eventually uploaded without user action.
+setInterval(deferredIntervalsPush, 60 * 1000);

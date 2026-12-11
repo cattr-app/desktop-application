@@ -1,4 +1,6 @@
+const path = require('path');
 const { EventEmitter } = require('events');
+const { execFile } = require('child_process');
 const { powerMonitor } = require('electron');
 const Log = require('../utils/log');
 const { Task, Project } = require('../models').db.models;
@@ -18,6 +20,65 @@ const ScreenshotsState = require('../constants/ScreenshotsState')
 
 const log = new Log('TaskTracker');
 
+/**
+ * On GNOME Wayland, Electron's powerMonitor.getSystemIdleTime() always returns 0.
+ * It uses X11's XScreenSaverQueryInfo via XWayland, but Wayland input events never
+ * flow through XWayland, so the X11 idle counter never increments.
+ * This helper uses GNOME Mutter's DBus IdleMonitor instead, which correctly tracks
+ * idle time regardless of whether input came from Wayland or X11 clients.
+ * Falls back to powerMonitor on X11, macOS, and Windows.
+ * @returns {Promise<number>} System idle time in seconds
+ */
+// Resolved path to the wayland-idle.py helper (outside asar archive)
+const _waylandIdleScript = path.join(
+  __dirname.replace('app.asar', 'app.asar.unpacked'),
+  '../utils/wayland-idle.py',
+);
+
+const _isLinuxWayland = () =>
+  process.platform === 'linux' &&
+  (Boolean(process.env.WAYLAND_DISPLAY) || process.env.XDG_SESSION_TYPE === 'wayland');
+
+/**
+ * Return idle time in seconds using Mutter's IdleMonitor DBus API via Python.
+ *
+ * We use Python (not gdbus) and intentionally omit DISPLAY from the child env.
+ * When an Electron child process inherits DISPLAY=:0, some glib/GTK libraries
+ * open an X11 connection on startup, which Mutter counts as "user activity" and
+ * resets the idle timer to 0. Without DISPLAY the child is a pure D-Bus client
+ * and does not affect the idle counter.
+ */
+const getIdleTimeSecs = () => {
+  if (_isLinuxWayland()) {
+    return new Promise(resolve => {
+      // Minimal env: only D-Bus and PATH — no DISPLAY, no GTK vars
+      const childEnv = {
+        DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || '',
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR
+          || `/run/user/${process.getuid ? process.getuid() : 1000}`,
+        HOME: process.env.HOME || '',
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      };
+
+      execFile(
+        'python3',
+        [_waylandIdleScript],
+        { timeout: 2000, encoding: 'utf8', env: childEnv },
+        (err, stdout, stderr) => {
+          if (err) {
+            log.debug(`wayland-idle.py failed (falling back to powerMonitor): ${stderr || err.message}`);
+            resolve(powerMonitor.getSystemIdleTime());
+            return;
+          }
+          const secs = parseInt(stdout.trim(), 10);
+          resolve(Number.isFinite(secs) ? secs : powerMonitor.getSystemIdleTime());
+        },
+      );
+    });
+  }
+  return Promise.resolve(powerMonitor.getSystemIdleTime());
+};
+
 class TaskTracker extends EventEmitter {
 
   constructor() {
@@ -29,6 +90,13 @@ class TaskTracker extends EventEmitter {
      * @type {Boolean}
      */
     this.active = false;
+
+    /**
+     * Identity of the current tracking session.
+     * Incremented when a session ends, so captures still in flight can detect it.
+     * @type {Number}
+     */
+    this.trackingSessionId = 0;
 
     /**
      * Designated time counter (ticker)
@@ -59,6 +127,37 @@ class TaskTracker extends EventEmitter {
      * @type {Number|null}
      */
     this.inactivityDetectionTimerId = null;
+
+    /**
+     * Generation counter for the inactivity detector.
+     * Incremented when the detector is stopped so stale async results are discarded.
+     * @type {Number}
+     */
+    this.inactivityDetectorGeneration = 0;
+
+    /**
+     * Idle time (seconds) at the moment inactivity was detected.
+     * Used to calculate how much working time to push before stopping.
+     * @type {Number}
+     */
+    this._idleSecsAtDetection = 0;
+
+    /**
+     * Timestamp (ms) when the activity-proof popup was shown.
+     * Used to calculate the actual popup elapsed time so we don't
+     * over-deduct when the user clicks before the full countdown expires.
+     * @type {Number}
+     */
+    this._activityProofStartedAt = 0;
+
+    /**
+     * Guard flag to prevent re-entrant handling of activity-proof-result.
+     * Both the backend timeout and the renderer countdown can fire the event
+     * at nearly the same time; without this guard the async handler would run
+     * twice and emit tickDecrement twice.
+     * @type {Boolean}
+     */
+    this._activityProofHandling = false;
 
     /**
      * Identifier of timer, responsible for negative prove result of activity popup
@@ -109,40 +208,95 @@ class TaskTracker extends EventEmitter {
      */
     this.on('activity-proof-result', async result => {
 
-      // Disarm kill-switch/timeout keeper of this prove request
-      if (this.activityProofTimeoutTimerId) {
-
-        clearTimeout(this.activityProofTimeoutTimerId);
-        this.activityProofTimeoutTimerId = null;
-
-      }
-
-      // Soft-fail if tracker is not active
-      if (!this.active)
+      // Prevent double-handling: both the backend timeout and the renderer's
+      // countdown watcher can fire this event at nearly the same moment.
+      // Without this guard the async handler would run twice, emitting
+      // activity-proof-result-not-accepted (and therefore tickDecrement) twice.
+      if (this._activityProofHandling) {
+        log.debug('Ignored duplicate activity-proof-result event');
         return;
-
-      // Keep tracking, if request has been proven
-      if (result) {
-
-        // Dispatch activity proven event
-        log.debug('Activity proven by interactive popup');
-        this.emit('activity-proof-result-accepted', true);
-
-        // Start inactivity detection
-        this.startInactivityDetection();
-        return;
-
       }
+      this._activityProofHandling = true;
 
-      // Inactivity is not detected, dispatching corresponding event
-      log.debug('Activity is not confirmed via interactive popup, stopping tracker');
-      this.emit('activity-proof-result-not-accepted', {
-        duration: this.ticker.ticks,
-        task: { id: this.currentTask.id },
-      });
+      try {
 
-      // Stopping the tracker
-      await this.stop(false);
+        // Disarm kill-switch/timeout keeper of this prove request
+        if (this.activityProofTimeoutTimerId) {
+
+          clearTimeout(this.activityProofTimeoutTimerId);
+          this.activityProofTimeoutTimerId = null;
+
+        }
+
+        // Soft-fail if tracker is not active
+        if (!this.active)
+          return;
+
+        // Keep tracking, if request has been proven
+        if (result) {
+
+          // Dispatch activity proven event
+          log.debug('Activity proven by interactive popup');
+          this.emit('activity-proof-result-accepted', true);
+
+          // Re-read user settings so a changed inactivity timeout takes effect
+          // immediately after the popup, without requiring a tracker restart.
+          Authentication.getCurrentUser(true)
+            .then(user => {
+              if (!this.active) return; // tracking stopped before response arrived
+              this.inactivityTimeLimit = user.inactivityTimeout * 60;
+              this.captureInterval = user.screenshotsInterval * 60;
+            })
+            .catch(() => {});
+
+          // Start inactivity detection
+          this.startInactivityDetection();
+          return;
+
+        }
+
+        // Calculate dead time (idle + popup elapsed) BEFORE emitting the event so
+        // the renderer receives the correct lost amount. Using actual popup elapsed
+        // time avoids over-deducting when the user clicks before the countdown ends.
+        const actualProofSecs = this._activityProofStartedAt
+          ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
+          : this.activityProofDuration;
+        const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
+        const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
+        // Pass only the truly discarded ticks (idle + popup) so the renderer
+        // subtracts the right amount and shows the correct main-timer total.
+        const actualLostTicks = this.ticker.ticks - workingTicks;
+
+        log.debug('Activity is not confirmed via interactive popup, stopping tracker');
+        this.emit('activity-proof-result-not-accepted', {
+          duration: actualLostTicks,
+          task: { id: this.currentTask.id, name: this.currentTask.name },
+        });
+
+        // Stop the ticker before awaiting the partial capture so no concurrent
+        // interval-capture event fires while the network request is in flight.
+        this.ticker.stop(true);
+
+        if (workingTicks >= 1 && this.currentInterval.startedAt) {
+          const workingEndAt = new Date(this.currentInterval.startedAt.getTime() + workingTicks * 1000);
+          // Bound the upload: a server that accepts the connection but never responds
+          // would otherwise leave stop(false) pending forever. If we time out, the
+          // in-flight request continues in background — if the server eventually
+          // responds the interval is saved; if the connection later fails, the SDK's
+          // own error path triggers backupInterval for a deferred retry.
+          const captureOrTimeout = Promise.race([
+            this.captureCurrentInterval(workingTicks, this.currentInterval.startedAt, workingEndAt),
+            new Promise(resolve => setTimeout(resolve, 30_000)),
+          ]);
+          await captureOrTimeout.catch(err => log.error('Failed to push partial interval before inactivity stop', err));
+        }
+
+        // Stopping the tracker (without pushing an additional interval)
+        await this.stop(false);
+
+      } finally {
+        this._activityProofHandling = false;
+      }
 
     });
 
@@ -158,8 +312,11 @@ class TaskTracker extends EventEmitter {
       this.emit('tick', this.currentTaskTimeTrackedToday);
       this.emit('tick-relative', this.ticker.ticks);
 
-      // Dispatch interval capture transactional event, if it is the right time
-      if (this.ticker.ticks === this.captureInterval)
+      // Dispatch interval capture transactional event, if it is the right time.
+      // Using >= instead of === so that a mid-session captureInterval reduction
+      // (from a user settings change) still fires the next capture on time.
+      // Guard captureInterval > 0 so a zero/null value doesn't fire every tick.
+      if (this.captureInterval > 0 && this.ticker.ticks >= this.captureInterval)
         this.emit('interval-capture');
 
     });
@@ -260,25 +417,45 @@ class TaskTracker extends EventEmitter {
     if (this.inactivityDetectionTimerId)
       throw new UIError(500, 'Reject request to spawn overlapping inactivity detector');
 
-    // Starts new interval timer to check idle time each second
-    this.inactivityDetectionTimerId = setInterval(() => {
+    // Starts new interval timer to check idle time each second.
+    // getIdleTimeSecs() is async (DBus call on Wayland), so guard against overlapping checks
+    // and against stale results arriving after the detector has been stopped.
+    let _idleCheckInProgress = false;
+    const _myGeneration = ++this.inactivityDetectorGeneration;
+    this.inactivityDetectionTimerId = setInterval(async () => {
 
-      // Get system idle time counter
-      const currentIdleTime = powerMonitor.getSystemIdleTime();
+      if (_idleCheckInProgress) return;
+      _idleCheckInProgress = true;
 
-      // Handle inactivity, if system idle time is over the limit for this account
-      if (currentIdleTime > this.inactivityTimeLimit) {
+      try {
+        // Get system idle time counter (Wayland-aware)
+        const currentIdleTime = await getIdleTimeSecs();
 
-        // Dispatch corresponding event
-        this.emit('inactivity-detected');
+        // Discard result if the detector was stopped or restarted while we were awaiting
+        if (this.inactivityDetectorGeneration !== _myGeneration) return;
 
-        // Trigger inactivity detection routine
-        this.triggerInactivityDetection();
+        // Handle inactivity, if system idle time is over the limit for this account
+        if (currentIdleTime > this.inactivityTimeLimit) {
 
-        // Stops this interval timer
-        clearInterval(this.inactivityDetectionTimerId);
-        this.inactivityDetectionTimerId = null;
+          // Record idle duration so we can calculate working time later
+          this._idleSecsAtDetection = currentIdleTime;
 
+          // Invalidate this generation so any in-flight awaits are ignored
+          this.inactivityDetectorGeneration++;
+
+          // Dispatch corresponding event
+          this.emit('inactivity-detected');
+
+          // Trigger inactivity detection routine
+          this.triggerInactivityDetection();
+
+          // Stops this interval timer
+          clearInterval(this.inactivityDetectionTimerId);
+          this.inactivityDetectionTimerId = null;
+
+        }
+      } finally {
+        _idleCheckInProgress = false;
       }
 
     }, 1000);
@@ -297,6 +474,9 @@ class TaskTracker extends EventEmitter {
     if (!this.inactivityDetectionTimerId)
       return false;
 
+    // Invalidate the current generation so any in-flight async idle check is discarded
+    this.inactivityDetectorGeneration++;
+
     // Stop interval timer, then clear detection timer ID
     clearInterval(this.inactivityDetectionTimerId);
     this.inactivityDetectionTimerId = null;
@@ -310,6 +490,10 @@ class TaskTracker extends EventEmitter {
   triggerInactivityDetection() {
 
     log.debug('Inactivity detected, emit activity proof request');
+
+    // Record when the proof popup was shown so we can calculate the actual
+    // elapsed popup time (not the maximum countdown) when the user responds.
+    this._activityProofStartedAt = Date.now();
 
     // Dispatch activity proof request event
     this.emit('activity-proof-request', this.activityProofDuration * 1000);
@@ -412,8 +596,13 @@ class TaskTracker extends EventEmitter {
 
     }
 
-    // Get current user properties, then calculate all necessary intervals
-    const currentUser = await Authentication.getCurrentUser();
+    // Fetch fresh user properties from the API when starting the tracker so changes
+    // made in the web UI take effect immediately. Use a 5 s timeout and fall back to
+    // the cached user to avoid blocking tracker start if the network is slow.
+    const currentUser = await Promise.race([
+      Authentication.getCurrentUser(true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+    ]).catch(() => Authentication.getCurrentUser());
     this.inactivityTimeLimit = currentUser.inactivityTimeout * 60;
     this.captureInterval = currentUser.screenshotsInterval * 60;
 
@@ -450,14 +639,13 @@ class TaskTracker extends EventEmitter {
 
     // Enable active window tracking
     const trackingFeatures = await trackingFeature.getCurrentFeatures();
-    console.log(trackingFeatures);
     if (trackingFeatures.includes('APP_MONITORING'))
       activeWindow.start();
 
     // Dispatch corresponding event
     this.setTrackerStatus(true);
     this.emit(action, this.currentTask.id);
-    log.debug(`Started task "${this.currentTask.name}" with ${this.captureInterval}s capture interval`);
+    log.debug(`Started task "${this.currentTask.name}" with ${this.captureInterval}s capture interval, inactivity limit ${this.inactivityTimeLimit}s`);
 
   }
 
@@ -496,6 +684,7 @@ class TaskTracker extends EventEmitter {
 
     // Move current task to previous, reset active flag
     this.setTrackerStatus(false);
+    this.trackingSessionId += 1;
     this.previousTask = this.currentTask;
     this.currentTask = null;
 
@@ -517,6 +706,10 @@ class TaskTracker extends EventEmitter {
 
     }
 
+    // Release the persistent Wayland ScreenCast session so the recording
+    // indicator disappears when tracking stops.
+    Screenshot.stopWaylandDaemon();
+
     // Emit transactional event
     if (emitEvent)
       this.emit('stopped');
@@ -536,11 +729,17 @@ class TaskTracker extends EventEmitter {
     if (!this.active || !this.currentTask)
       throw new UIError(500, 'Rejected interval capture due to stopped tracker');
 
+    // Snapshot the task and session now, before any await, so a concurrent stop()
+    // followed by a new task start cannot swap in a different one while this
+    // capture is in flight.
+    const capturedTask = this.currentTask;
+    const capturedSessionId = this.trackingSessionId;
+
     try {
 
       // Get properties of current user account
       const currentUser = await Authentication.getCurrentUser();
-      const currentTaskId = this.currentTask.id;
+      const currentTaskId = capturedTask.id;
       const currentTrackingFeatures = await trackingFeature.getCurrentFeatures() || [];
 
       // Get amount of ticks tracked
@@ -593,7 +792,7 @@ class TaskTracker extends EventEmitter {
       // Creating interval object
       const interval = {
 
-        task_id: this.currentTask.externalId,
+        task_id: capturedTask.externalId,
         start_at: startAt,
         end_at: endAt,
         user_id: currentUser.id,
@@ -604,18 +803,25 @@ class TaskTracker extends EventEmitter {
       };
 
       // Saving time interval
-      await TimeController.saveTrackedTime(this.currentTask.id, ticks);
+      await TimeController.saveTrackedTime(capturedTask.id, ticks);
       log.debug(`Track time is updated (+${ticks} ticks)`);
 
       // Creating screenshot, if screenshot capture enabled for this user account
       let intervalScreenshot = null;
-      const mustCapture = this.currentTask?.Project?.screenshotsState === ScreenshotsState.REQUIRED
-      const optionalCapture = this.currentTask?.Project?.screenshotsState === ScreenshotsState.OPTIONAL
-      if (
-        mustCapture
+      const mustCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.REQUIRED
+      const optionalCapture = capturedTask?.Project?.screenshotsState === ScreenshotsState.OPTIONAL
+      const screenshotAllowed = mustCapture
         || (optionalCapture && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
-        || (this.currentTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'))
-      ) {
+        || (capturedTask?.Project == null && currentTrackingFeatures.includes('DESKTOP_SCREENSHOTS'));
+
+      // The session may have ended during the awaits above. Never take a screenshot
+      // then (it would also restart the Wayland daemon), but still push the interval.
+      if (screenshotAllowed && capturedSessionId !== this.trackingSessionId) {
+
+        log.debug('Skipping screenshot, since its tracking session has ended');
+
+      } else if (screenshotAllowed) {
+
         try {
 
           // Capture screenshot in the soft-fail manner
@@ -624,8 +830,15 @@ class TaskTracker extends EventEmitter {
 
         } catch (err) {
 
-          log.error('Error occured during screenshot capture for interval', err, true);
-          this.emit('screenshot-capture-failed', err);
+          // Cancelled by stopping the tracker, which is not a failure
+          if (err.errorId === 'WSCR017')
+            log.debug('Screenshot cancelled, since tracking has stopped');
+          else {
+
+            log.error('Error occured during screenshot capture for interval', err, true);
+            this.emit('screenshot-capture-failed', err);
+
+          }
 
         }
 
