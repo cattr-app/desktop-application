@@ -230,11 +230,14 @@ const makeWaylandScreenshot = async () => {
   };
 
   // An image taken after tracking stopped must not be requested or returned.
+  // The check runs in finally, so a failure after stop is a cancellation too.
   const fallbackToSingleShot = async () => {
     throwIfStopped();
-    const buf = await makeWaylandScreenshotSingleShot();
-    throwIfStopped();
-    return buf;
+    try {
+      return await makeWaylandScreenshotSingleShot();
+    } finally {
+      throwIfStopped();
+    }
   };
 
   try {
