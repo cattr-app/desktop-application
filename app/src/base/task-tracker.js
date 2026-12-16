@@ -347,6 +347,14 @@ class TaskTracker extends EventEmitter {
      */
     this.on('interval-capture', async () => {
 
+      // A proof dialog is open: skip the reset so the inactivity handler can
+      // read the unmodified ticker when the proof resolves. The >= guard in the
+      // tick handler ensures this event fires again once the proof is dismissed.
+      if (this._activityProofHandling) {
+        log.debug('Deferred interval-capture: activity proof is pending');
+        return;
+      }
+
       // Saving current ticks counter value, then reset the ticker
       const { ticks } = this.ticker;
       this.ticker.reset();
