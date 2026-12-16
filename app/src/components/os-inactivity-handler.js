@@ -205,8 +205,10 @@ class OsInactivityHandler {
 
         notify.on('click', () => {
 
-          tracker.start(task.id).catch(() => {});
-          osIntegration.windowFocus();
+          if (!tracker.active) {
+            tracker.start(task.id).catch(() => {});
+            osIntegration.windowFocus();
+          }
 
         });
 

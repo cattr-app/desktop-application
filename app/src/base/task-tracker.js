@@ -149,6 +149,7 @@ class TaskTracker extends EventEmitter {
      * @type {Number}
      */
     this._activityProofStartedAt = 0;
+    this._ticksAtProofStart = 0;
 
     /**
      * Guard flag to prevent re-entrant handling of activity-proof-result.
@@ -258,14 +259,17 @@ class TaskTracker extends EventEmitter {
         // Calculate dead time (idle + popup elapsed) BEFORE emitting the event so
         // the renderer receives the correct lost amount. Using actual popup elapsed
         // time avoids over-deducting when the user clicks before the countdown ends.
-        const actualProofSecs = this._activityProofStartedAt
-          ? Math.round((Date.now() - this._activityProofStartedAt) / 1000)
+        const actualProofTicks = this._ticksAtProofStart > 0
+          ? Math.max(0, this.ticker.ticks - this._ticksAtProofStart)
           : this.activityProofDuration;
+        const actualProofSecs = actualProofTicks;
         const totalIdleSecs = this._idleSecsAtDetection + actualProofSecs;
         const workingTicks = Math.max(0, this.ticker.ticks - totalIdleSecs);
         // Pass only the truly discarded ticks (idle + popup) so the renderer
         // subtracts the right amount and shows the correct main-timer total.
         const actualLostTicks = this.ticker.ticks - workingTicks;
+
+        const proofTask = this.currentTask;
 
         log.debug('Activity is not confirmed via interactive popup, stopping tracker');
         this.emit('activity-proof-result-not-accepted', {
@@ -291,8 +295,9 @@ class TaskTracker extends EventEmitter {
           await captureOrTimeout.catch(err => log.error('Failed to push partial interval before inactivity stop', err));
         }
 
-        // Stopping the tracker (without pushing an additional interval)
-        await this.stop(false);
+        // Only stop the original session — a manual stop+restart may have swapped tasks.
+        if (this.active && this.currentTask === proofTask)
+          await this.stop(false);
 
       } finally {
         this._activityProofHandling = false;
@@ -502,6 +507,7 @@ class TaskTracker extends EventEmitter {
     // Record when the proof popup was shown so we can calculate the actual
     // elapsed popup time (not the maximum countdown) when the user responds.
     this._activityProofStartedAt = Date.now();
+    this._ticksAtProofStart = this.ticker.ticks;
 
     // Dispatch activity proof request event
     this.emit('activity-proof-request', this.activityProofDuration * 1000);

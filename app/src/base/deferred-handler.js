@@ -99,13 +99,13 @@ const deferredIntervalsPush = async () => {
 
       }
 
-      // Server permanently rejected this interval (bad data).
-      // Remove it so the "Not synced" counter stays accurate.
+      // Server rejected this interval with 422. Skip it this cycle rather than
+      // destroying it — the row stays in the queue for manual inspection/export.
+      // Destroying on 422 alone risks permanent data loss if the rejection is
+      // transient or caused by a server-side bug.
       if (error.isApiError && error.statusCode === 422) {
 
-        await rawInterval.destroy();
-        log.warning(`Permanently removed invalid interval ${rawInterval.id}: ${error.code} — ${error.message}`);
-        TaskTracker.emit('interval-pushed', { deferred: true });
+        log.warning(`Server rejected interval ${rawInterval.id} with 422 (${error.code}): ${error.message}. Row preserved for recovery.`);
 
       } else {
 

@@ -46,6 +46,7 @@ let _pendingCapture = null;  // { resolve, reject } for the in-flight capture
 let _daemonReadyTimer = null; // module-level handle so stopWaylandDaemon can cancel it
 let _cancelStartup = null;    // rejects the pending startup promise
 let _stopCount = 0;           // bumped on every stop, so older captures know they are cancelled
+let _singleShotProc = null;   // ChildProcess for an in-flight single-shot capture, killable on stop
 
 const _cancelledError = () => new UIError(500, 'Wayland daemon stopped', 'WSCR017');
 
@@ -186,6 +187,10 @@ const _ensureDaemon = () => {
 const stopWaylandDaemon = () => {
   // Cancel captures started before this stop, even if the daemon already exited.
   _stopCount += 1;
+  if (_singleShotProc) {
+    _singleShotProc.kill();
+    _singleShotProc = null;
+  }
   if (!_daemon) return;
   // Cancel the startup deadline so a stale WSCR018 rejection can't trigger a
   // post-stop single-shot capture after the daemon is detached.
@@ -282,11 +287,12 @@ const makeWaylandScreenshot = async () => {
 const makeWaylandScreenshotSingleShot = () =>
   new Promise((resolve, reject) => {
     const timeStart = Date.now();
-    execFile(
+    _singleShotProc = execFile(
       'python3',
       [_scriptPath()],
       { timeout: 50_000, encoding: 'utf8', env: _childEnv(), maxBuffer: 20 * 1024 * 1024 },
       (err, stdout, stderr) => {
+        _singleShotProc = null;
         if (err) {
           const msg = stderr ? stderr.trim() : err.message;
           log.error('WSCR001', `Wayland portal screenshot failed: ${msg}`, true);
