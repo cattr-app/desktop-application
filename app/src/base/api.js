@@ -1,7 +1,12 @@
 const Cattr = require('@amazingcat/node-cattr');
 const keychain = require('../utils/keychain');
+const { app } = require('electron');
 
 const api = new Cattr();
+
+api.axiosConfiguration.headers = {
+  'User-Agent': `Cattr-Desktop/${app.getVersion()} (${process.platform}; ${process.arch})`,
+};
 
 api.tokenProvider = {
 
