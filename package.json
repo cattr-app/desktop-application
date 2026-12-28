@@ -23,6 +23,7 @@
     "package-windows": "electron-builder -p never -w portable nsis",
     "package-dev-windows": "cross-env AT_DEVMODE=meow electron-builder -p never -w portable nsis",
     "package-mac": "electron-builder -p never -m",
+    "package-mac-arm64": "electron-builder -p never -m --arm64 -c.mac.artifactName=Cattr_arm64.dmg",
     "clean-development": "npx cross-env AT_DEVMODE=meow electron ./tools/clean-development.js"
   },
   "repository": "github:cattr-app/desktop-application",

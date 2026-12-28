@@ -85,11 +85,12 @@ Package for the current target platform:
 
 | Host | Command | Output |
 | --- | --- | --- |
-| macOS | `npm run package-mac` | DMG; signed when signing credentials are available and notarized when notarization credentials are also available |
+| macOS (Intel) | `npm run package-mac` | DMG; signed when signing credentials are available and notarized when notarization credentials are also available |
+| macOS (Apple Silicon) | `npm run package-mac-arm64` | Same as above, as `Cattr_arm64.dmg` |
 | Linux | `npm run package-linux` | AppImage, DEB, and tar.gz |
 | Windows | `npm run package-windows` | NSIS installer and portable executable |
 
-Artifacts are written to `target/`. macOS packages can only be built on macOS. Linux can also build Windows packages when Wine is installed; Windows builds Windows packages only.
+Artifacts are written to `target/`. macOS packages can only be built on macOS. The Apple Silicon package is cross-built with the x64 Node.js, because Node.js 14 has no macOS arm64 build. Linux can also build Windows packages when Wine is installed; Windows builds Windows packages only.
 
 ### macOS signing and notarization
 
@@ -123,7 +124,7 @@ If no macOS secrets are configured, the workflow continues to produce an unsigne
 
 ## Releases
 
-Pushing a tag matching `v*` starts `.github/workflows/release.yml`. The workflow uses npm to install dependencies, builds Linux and Windows packages plus a macOS DMG, optionally signs and notarizes the macOS application when the corresponding repository secrets are configured, attests the generated artifacts, uploads them to a draft GitHub release, and publishes the release after every platform build succeeds.
+Pushing a tag matching `v*` starts `.github/workflows/release.yml`. The workflow uses npm to install dependencies, builds Linux and Windows packages plus separate macOS DMGs for Intel (`Cattr.dmg`) and Apple Silicon (`Cattr_arm64.dmg`), optionally signs and notarizes the macOS applications when the corresponding repository secrets are configured, attests the generated artifacts, uploads them to a draft GitHub release, and publishes the release after every platform build succeeds.
 
 ## Project layout
 

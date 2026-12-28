@@ -7,6 +7,10 @@ const appIcons = require('./utils/icons');
 
 const { WEBCONTENTS_ALLOWED_PROTOCOLS } = require('./constants/url');
 
+// Electron 14 can show an empty white window on Apple Silicon when it renders through the GPU
+if (process.platform === 'darwin' && process.arch === 'arm64')
+  app.disableHardwareAcceleration();
+
 /**
  * Object, containing Electron browser window
  * @type {Object}
