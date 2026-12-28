@@ -12,8 +12,50 @@ permissions:
   artifact-metadata: write
 
 jobs:
+  previous-release:
+    name: Find previous release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout only
+    outputs:
+      tag: ${{ steps.previous.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The whole history and all tags are needed to find the previous release
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Find the previous release tag
+        id: previous
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$RELEASE_TAG" HEAD)"
+          if [ "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "::error::$tag points at the same commit as $RELEASE_TAG, so there is nothing to verify"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # Every contributor of the commits since the previous release must have accepted the CLA.
+  # Nothing is built or published before this job passes.
+  cla:
+    name: Verify CLA acceptance
+    needs: previous-release
+    permissions: {}
+    uses: cattr-app/cla-actions/.github/workflows/verify.yml@v1
+    with:
+      base: ${{ needs.previous-release.outputs.tag }}
+      head: ${{ github.sha }}
+    secrets:
+      CATTR_CLA_BOT_PRIVATE_KEY: ${{ secrets.CATTR_CLA_BOT_PRIVATE_KEY }}
+
   create-draft-release:
     name: Create draft release
+    needs: cla
     runs-on: ubuntu-latest
 
     steps:
