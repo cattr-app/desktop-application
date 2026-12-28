@@ -225,13 +225,16 @@ jobs:
             exit 1
           fi
           binaries=("$app_path/Contents/MacOS/Cattr")
-          for module in keytar.node node_sqlite3.node; do
-            module_path="$(find "$app_path/Contents/Resources" -type f -name "$module" -print -quit)"
-            if [[ -z "$module_path" ]]; then
-              echo "$module was not found in $app_path." >&2
-              exit 1
-            fi
-            binaries+=("$module_path")
+          # Native modules are packed into app.asar
+          asar="$PWD/node_modules/.bin/asar"
+          archive="$PWD/$app_path/Contents/Resources/app.asar"
+          modules_dir="$(mktemp -d)"
+          for module in \
+            node_modules/keytar/build/Release/keytar.node \
+            node_modules/sqlite3/lib/binding/napi-v6-darwin-unknown-"${EXPECTED_ARCH/x86_64/x64}"/node_sqlite3.node
+          do
+            (cd "$modules_dir" && "$asar" extract-file "$archive" "$module")
+            binaries+=("$modules_dir/$(basename "$module")")
           done
           for binary in "${binaries[@]}"; do
             archs="$(lipo -archs "$binary")"
