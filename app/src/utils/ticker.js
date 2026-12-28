@@ -116,14 +116,18 @@ class Ticker extends EventEmitter {
         // Calculate difference (in case of some system lags and CPU full load)
         const diff = Math.round((Date.now() - this._lastRegisteredTick) / 1000);
 
-        // If there is any significant difference - apply the ticks diff
-        if (diff > 1)
+        // If there is any significant difference - apply the ticks diff (it includes this tick)
+        if (diff > 1) {
           this._ticks += diff;
+        } else {
+          // Increment the ticker by one second
+          this._ticks += 1;
+        }
 
+      } else {
+        // First tick after start/reset: increment by one second
+        this._ticks += 1;
       }
-
-      // Increment the ticker
-      this._ticks += 1;
 
       // Emit event
       this.emit('tick');

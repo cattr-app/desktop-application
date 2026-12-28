@@ -158,8 +158,9 @@ class TaskTracker extends EventEmitter {
       this.emit('tick', this.currentTaskTimeTrackedToday);
       this.emit('tick-relative', this.ticker.ticks);
 
-      // Dispatch interval capture transactional event, if it is the right time
-      if (this.ticker.ticks === this.captureInterval)
+      // Dispatch interval capture transactional event once the capture point is reached.
+      // Use >= because the ticker can jump over the exact interval after a delayed timer.
+      if (this.captureInterval && this.ticker.ticks >= this.captureInterval)
         this.emit('interval-capture');
 
     });
