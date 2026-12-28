@@ -8,6 +8,15 @@
 set -euo pipefail
 
 npm_script="$1"
+case "$npm_script" in
+  package-mac) app_path=target/mac/Cattr.app ;;
+  package-mac-arm64) app_path=target/mac-arm64/Cattr.app ;;
+  *)
+    echo "Unknown macOS packaging script: $npm_script" >&2
+    exit 1
+    ;;
+esac
+
 max_attempts=3
 retry_delay="${RETRY_DELAY:-15}"
 log="$(mktemp)"
@@ -29,9 +38,8 @@ for ((attempt = 1; ; attempt++)); do
     exit 1
   fi
 
-  app_path="$(find target -type d -name 'Cattr.app' -print -quit)"
-  if [[ -z "$app_path" ]]; then
-    echo 'Packaged Cattr.app was not found.' >&2
+  if [[ ! -d "$app_path" ]]; then
+    echo "$app_path was not found." >&2
     exit 1
   fi
 

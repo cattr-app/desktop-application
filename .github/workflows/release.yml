@@ -224,12 +224,16 @@ jobs:
             echo 'Packaged Cattr.app was not found.' >&2
             exit 1
           fi
-          # electron-builder rebuilds native modules in place before packing them
-          for binary in \
-            "$app_path/Contents/MacOS/Cattr" \
-            node_modules/keytar/build/Release/keytar.node \
-            node_modules/sqlite3/lib/binding/napi-v6-darwin-unknown-"${EXPECTED_ARCH/x86_64/x64}"/node_sqlite3.node
-          do
+          binaries=("$app_path/Contents/MacOS/Cattr")
+          for module in keytar.node node_sqlite3.node; do
+            module_path="$(find "$app_path/Contents/Resources" -type f -name "$module" -print -quit)"
+            if [[ -z "$module_path" ]]; then
+              echo "$module was not found in $app_path." >&2
+              exit 1
+            fi
+            binaries+=("$module_path")
+          done
+          for binary in "${binaries[@]}"; do
             archs="$(lipo -archs "$binary")"
             echo "$binary: $archs"
             if [[ "$archs" != "$EXPECTED_ARCH" ]]; then
