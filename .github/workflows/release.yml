@@ -107,6 +107,14 @@ jobs:
             # with existing x64 macOS installations.
             os: macos-15-intel
             package-command: package-mac
+            macos-arch: x86_64
+            attestation-subject-path: target/*.dmg
+          - name: macOS arm64
+            # Node 14 has no macOS arm64 build, so the Apple Silicon
+            # application is cross-built on the Intel image.
+            os: macos-15-intel
+            package-command: package-mac-arm64
+            macos-arch: arm64
             attestation-subject-path: target/*.dmg
 
     steps:
@@ -140,7 +148,7 @@ jobs:
         run: npm run build-release
 
       - name: Prepare macOS signing and notarization credentials
-        if: matrix.name == 'macOS'
+        if: runner.os == 'macOS'
         id: macos-credentials
         shell: bash
         env:
@@ -188,25 +196,50 @@ jobs:
           echo "macOS notarization: $notarization"
 
       - name: Package application
-        if: matrix.name != 'macOS'
+        if: runner.os != 'macOS'
         run: npm run ${{ matrix.package-command }}
 
       - name: Package unsigned macOS application
-        if: matrix.name == 'macOS' && steps.macos-credentials.outputs.signing == 'no'
-        run: npm run package-mac
+        if: runner.os == 'macOS' && steps.macos-credentials.outputs.signing == 'no'
+        run: npm run ${{ matrix.package-command }}
 
       - name: Package signed macOS application
-        if: matrix.name == 'macOS' && steps.macos-credentials.outputs.signing == 'yes'
+        if: runner.os == 'macOS' && steps.macos-credentials.outputs.signing == 'yes'
         env:
           CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
           APPLE_API_KEY: ${{ steps.macos-credentials.outputs.apple-api-key }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: npm run package-mac
+        run: npm run ${{ matrix.package-command }}
+
+      - name: Verify macOS application architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.macos-arch }}
+        run: |
+          app_path="$(find target -type d -name 'Cattr.app' -print -quit)"
+          if [[ -z "$app_path" ]]; then
+            echo 'Packaged Cattr.app was not found.' >&2
+            exit 1
+          fi
+          # electron-builder rebuilds native modules in place before packing them
+          for binary in \
+            "$app_path/Contents/MacOS/Cattr" \
+            node_modules/keytar/build/Release/keytar.node \
+            node_modules/sqlite3/lib/binding/napi-v6-darwin-unknown-"${EXPECTED_ARCH/x86_64/x64}"/node_sqlite3.node
+          do
+            archs="$(lipo -archs "$binary")"
+            echo "$binary: $archs"
+            if [[ "$archs" != "$EXPECTED_ARCH" ]]; then
+              echo "Unexpected architecture of $binary: $archs (expected $EXPECTED_ARCH)." >&2
+              exit 1
+            fi
+          done
 
       - name: Verify macOS application signature
-        if: matrix.name == 'macOS' && steps.macos-credentials.outputs.signing == 'yes'
+        if: runner.os == 'macOS' && steps.macos-credentials.outputs.signing == 'yes'
         shell: bash
         run: |
           app_path="$(find target -type d -name 'Cattr.app' -print -quit)"
@@ -223,7 +256,7 @@ jobs:
           fi
 
       - name: Validate macOS notarization ticket
-        if: matrix.name == 'macOS' && steps.macos-credentials.outputs.notarization == 'yes'
+        if: runner.os == 'macOS' && steps.macos-credentials.outputs.notarization == 'yes'
         shell: bash
         run: |
           app_path="$(find target -type d -name 'Cattr.app' -print -quit)"
